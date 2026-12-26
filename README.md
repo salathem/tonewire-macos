@@ -1,11 +1,12 @@
 # Tonewire for macOS
 
-**The first five parts. There is no app here yet, and nothing you can install.**
+**The first six parts. There is no app here yet, and nothing you can install.**
 
 This Swift package reads and writes what Tonewire sends over the network, and turns the packets of several streams back into sound. The rules are in the Tonewire specification, draft 0.1. "Section" in the code means a section of that text.
 
 - `TonewireCore` only calculates: no sockets, no sound card, no window, no Apple frameworks.
-- `TonewireNet` finds streams on the network, receives them and sends your own. It does not play anything yet.
+- `TonewireNet` finds streams on the network, receives them and sends your own. It does not play anything by itself.
+- `TonewireAudio` stands between the network and a sound card, in both directions, and follows the clock of the card. It opens no card: your program does that.
 
 ## TonewireCore
 
@@ -46,9 +47,9 @@ Real-time threads run the receiving part and `SendClock`. So these take no locks
 |---|---|
 | `StreamFinder` | Listens to announcements and reports the list whenever it changes |
 | `StreamReceiver` | Receives up to eight streams on one network interface, and says how each of them is doing |
-| `BlockSink` | What takes the sound, one millisecond after the other. You write this part |
+| `BlockSink` | What takes the sound, one millisecond after the other. `NetworkToCard` is one, or you write your own |
 | `StreamSender` | Sends up to eight streams on one network interface, announces them, and says how each of them is doing |
-| `BlockSource` | What gives the sound for a stream, one millisecond after the other. You write this part |
+| `BlockSource` | What gives the sound for a stream, one millisecond after the other. `CardToNetwork` has them, or you write your own |
 | `NetworkProblem` | What stands in the way on this computer, as a value with the number of the system |
 | `NetworkPlace` | An interface and our address there |
 | `HostClock` | The clock of this computer, the same one that Core Audio uses |
@@ -90,6 +91,82 @@ if let stream { sender.begin(stream, from: source) }
 - The status shows how late a packet went out at most. That must stay below 17 ms, and should stay below 1 ms (section 6).
 - The same rule for your `BlockSource` as for a `BlockSink`: it runs on a real-time thread, so it must not wait or allocate memory.
 
+## TonewireAudio
+
+| File in `Sources/TonewireAudio` | What it does |
+|---|---|
+| `NetworkToCard` | Takes the sound of a `StreamReceiver` and gives it to a card, in blocks of any size |
+| `CardToNetwork` | Takes the sound of a card and gives every stream of a `StreamSender` its source |
+| `BufferStatus` | The delay and the dropouts, and the names of the 64 channels between network and card |
+| `ClockBridge` | The core of both: a ring, a filter, and a fade for every output |
+| `ReadingPosition` | Decides where to read: measures the delay it needs, and follows the other clock |
+| `SoundRing` | The memory between the two threads, and what happens to a channel that brings nonsense |
+| `Converter` | Calculates the sound between two frames, for other rates and other clocks |
+| `Parts` | A fade, the connections between channels, and a gate that lets only one thread in |
+
+```swift
+import CoreAudio
+import TonewireAudio
+import TonewireNet
+
+// From the network to a card with 96 kHz and two channels.
+let fromNetwork = NetworkToCard(rate: 96_000, channels: 2)!
+fromNetwork.connect(NetworkChannel(slot: 0, channel: 0), to: 0)
+fromNetwork.connect(NetworkChannel(slot: 0, channel: 1), to: 1)
+let receiver = StreamReceiver(interface: "en7", streams: streams, sink: fromNetwork)
+receiver.start()
+
+// From the same card to the network.
+let toNetwork = CardToNetwork(rate: 96_000, channels: 2)!
+toNetwork.connect(0, to: NetworkChannel(slot: 0, channel: 0)!)
+sender.begin(stream, from: toNetwork.source(for: 0)!)
+
+// Finds one channel in the buffers of Core Audio. Some cards give all channels in one buffer, others each of them
+// in its own.
+func samples(
+    of channel: Int, in buffers: UnsafeMutableAudioBufferListPointer
+) -> (samples: UnsafeMutablePointer<Float>, stride: Int)? {
+    var first = 0
+    for buffer in buffers {
+        let count = Int(buffer.mNumberChannels)
+        if channel < first + count {
+            return buffer.mData.map { ($0.assumingMemoryBound(to: Float.self) + channel - first, count) }
+        }
+        first += count
+    }
+    return nil
+}
+
+// On the thread of the card. `input` and `output` are its buffers, and the times are the `mHostTime` it names for them.
+toNetwork.take(frames: frames, at: HostClock.time(ofTicks: inputTime)) { channel in
+    samples(of: channel, in: input).map { (UnsafePointer($0.samples), $0.stride) }
+}
+fromNetwork.render(frames: frames, at: HostClock.time(ofTicks: outputTime)) { channel in
+    samples(of: channel, in: output)
+}
+```
+
+**What it does**
+
+- The rate of the card may be 44.1 to 192 kHz. If its clock is not as fast as the one of the network, the sound is read up to 300 millionths faster or slower. Nobody hears that.
+- It finds the shortest safe delay by itself. For that it measures for a quarter of a second before it begins. `minimumDelay` can ask for more, from 3 to 100 ms, also while it plays. `status` always shows the delay that counts now, from the recording of a frame to the moment it is played, by the times that both sides name (section 6). For `NetworkToCard` the delay of the `StreamReceiver` is already in it.
+- It never clicks, with one exception under [known gaps](#known-gaps). If sound is missing, if the delay changes or if a channel is connected to another one, it fades out within 5 ms, and then begins again from silence. A new connection only affects its own channel, and a stream that is missing only its own channels.
+- What is not a number becomes silence before anything is calculated with it, only in its own channel. What is louder than full level stays as it is.
+- The levels are measured where the sound comes in. So they are there even if no card is running, or if nothing is being sent.
+
+**Rules for the thread of the card**
+
+- `take` and `render` take no lock, wait for nothing and allocate no memory. The same must be true for the closure you give them.
+- Name the time of the first frame on the `HostClock`: when it was recorded, or when it will be heard. If the card knows none, give 0. Without good times the delay cannot be right.
+- Up to 4096 frames at once. Larger blocks are silent.
+- `render` always fills all the room you give it, so nothing old can be left in there. `channels` must be the number of channels that the card really has. Nobody fills the others.
+- Only one thread at a time may call `take`, and only one `render`. Whoever comes second gets silence.
+- If the card leaves out blocks, everything begins again from silence after a quarter of a second.
+- If the card gets another rate, make a new `NetworkToCard` or `CardToNetwork`, and with it a new receiver, or new sources for the sender. The old one may still be called for a while, but somebody must hold on to it until then.
+- All sources of one `CardToNetwork` must go to the same `StreamSender`. Then all streams stay together to the frame.
+
+**Before you play into headphones: nothing in here limits the sound** (section 9). See below.
+
 ## In doubt, silence
 
 A stream in the wrong format is noise at full level. So the format must be named, by an announcement or by hand, and the packets must confirm it for at least 100 packets and one second:
@@ -100,8 +177,11 @@ A stream in the wrong format is noise at full level. So the format must be named
 
 ## Known gaps
 
-- There is no buffer towards a sound card yet, and nothing that follows its clock (sections 6 and 7). `StreamReceiver` shows the delay up to the `BlockSink`, without the way through the network.
-- `TonewireNet` does not read the clock of a talker yet, although `ClockEstimator` could. Nothing may follow a stream by surprise, and how to recognise a safe one is still open (section 7).
+- **There is no limiter and no protection for ears.** Section 9 requires one in everything that plays into headphones, and `NetworkToCard` is not such a product: it gives what it gets, also above full level. Whoever plays its sound into headphones must limit it after that.
+- **Nobody has tried `TonewireAudio` with a real sound card.** The tests use threads that behave like one. How exact the times of a real card are, and what it does when it is unplugged or changes its rate, is still open.
+- If a card that records loses a single block of less than 1 ms, for example 64 frames at 96 kHz, nobody notices, and there may be a click. A lower limit could mistake an inexact time of the card for a gap. Only real cards can show how exact they are.
+- A card that asks for its sound more than half a second before it plays it stays silent. If the clocks are more than 300 millionths apart, there is a short pause every few seconds, without a click.
+- `TonewireNet` does not read the clock of a talker yet, although `ClockEstimator` could. `NetworkToCard` follows the streams while it plays them, but nothing that we send follows one. That must never happen by surprise, and how to recognise a safe one is still open (section 7).
 - Sending is class F only. It cannot follow a network clock or the clock of another stream (class S), and it sends no RTCP sender reports, although section 6 recommends them for class F.
 - It sends 48 kHz in packets of 1 ms, nothing else. L16 is only rounded, without dither.
 - While it sends, it does not check again whether somebody else has begun at the same address.
@@ -122,6 +202,8 @@ swift test
 ```
 
 The tests of `TonewireNet` take about five minutes. They stay in this computer, make no sound and use random ports, so they can run while other audio programs do. If the interface were not the loopback, they would end before any socket for sending is open. `swift test --filter TonewireCoreTests` leaves them out.
+
+The tests of `TonewireAudio` take about half a minute, nearly all of them in artificial time. They open no sound card. `TONEWIRE_HOURS=8 swift test --filter manyHours` lets two clocks drift apart for eight hours, in a few minutes.
 
 The random tests always use the same numbers. `TONEWIRE_ROUNDS=3000 swift test --filter falsePackets` tries more of them. If a round fails, `TONEWIRE_ROUND=17 swift test --filter replay` plays it again and prints the few packets that matter.
 

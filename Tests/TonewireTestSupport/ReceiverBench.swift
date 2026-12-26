@@ -1,33 +1,35 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 The Tonewire authors
 
-import Foundation
-import TonewireTestSupport
-@testable import TonewireCore
+import TonewireCore
 
 /// Several talkers, the network and a `Receiver`, in artificial time.
-final class ReceiverBench {
-    let receiver = Receiver()
+package final class ReceiverBench {
+    package let receiver = Receiver()
     /// By slot. With 100 added it is a second talker on the same address.
-    var talkers: [Int: TestTalker]
-    let beginning = FrameTime.second
-    private(set) var now = FrameTime.second
+    package var talkers: [Int: TestTalker]
+    package let beginning = FrameTime.second
+    package private(set) var now = FrameTime.second
+    /// Gets every block at once, as long as the receiver still has it.
+    package var onBlock: ((Receiver.Block) -> Void)?
     private var underway: [(arrival: Int64, slot: Int, source: UInt32, bytes: [UInt8])] = []
     private let edge = EdgeMemory()
 
-    struct Went {
+    package struct Went {
         /// When its first frame was recorded, and when the block went out.
-        let time, out: Int64
-        let audible: UInt8
-        var delay: Int64 { out - time }
+        package let time, out: Int64
+        package let audible: UInt8
+        package var delay: Int64 { out - time }
     }
-    private(set) var blocks: [Went] = []
+    package private(set) var blocks: [Went] = []
     /// Channel 3 of slot 2 has the number 2 · 8 + 3. Only these are recorded. Silence is zeros.
     private let recorded: Set<Int>
     private var heard: [Int: [Float]] = [:]
 
     /// `expected`: `nil` means everywhere what the talker really sends.
-    init(_ talkers: [Int: TestTalker], expecting expected: [Int: ExpectedStream] = [:], record: Set<Int> = []) {
+    package init(
+        _ talkers: [Int: TestTalker], expecting expected: [Int: ExpectedStream] = [:], record: Set<Int> = []
+    ) {
         self.talkers = talkers
         recorded = record
         for (slot, talker) in talkers where slot < 100 {
@@ -36,26 +38,28 @@ final class ReceiverBench {
     }
 
     /// A single stream in slot 0.
-    convenience init(_ talker: TestTalker, expecting expected: ExpectedStream? = nil, record: Set<Int> = []) {
+    package convenience init(
+        _ talker: TestTalker, expecting expected: ExpectedStream? = nil, record: Set<Int> = []
+    ) {
         self.init([0: talker], expecting: expected.map { [0: $0] } ?? [:], record: record)
     }
 
-    var second: Double { Double(now - beginning) / 1e9 }
-    func status(_ slot: Int = 0) -> StreamStatus { receiver.status(of: slot, at: now) }
-    func state(_ slot: Int = 0) -> StreamState { status(slot).state }
-    func forget() { (heard, blocks) = ([:], []) }
+    package var second: Double { Double(now - beginning) / 1e9 }
+    package func status(_ slot: Int = 0) -> StreamStatus { receiver.status(of: slot, at: now) }
+    package func state(_ slot: Int = 0) -> StreamState { status(slot).state }
+    package func forget() { (heard, blocks) = ([:], []) }
     /// What was heard in this channel. Empty if it was not recorded, or if no block went out.
-    func sound(_ channel: Int, slot: Int = 0) -> [Float] { heard[slot * 8 + channel] ?? [] }
+    package func sound(_ channel: Int, slot: Int = 0) -> [Float] { heard[slot * 8 + channel] ?? [] }
     /// Of all recorded channels.
-    var loudest: Float { heard.values.map { $0.map(abs).max() ?? 0 }.max() ?? 0 }
-    var blocksWithSound: Int { blocks.count { $0.audible != 0 } }
+    package var loudest: Float { heard.values.map { $0.map(abs).max() ?? 0 }.max() ?? 0 }
+    package var blocksWithSound: Int { blocks.count { $0.audible != 0 } }
 
     /// How far the time between two blocks was away from 1 ms at most, in nanoseconds.
-    var unsteadiness: Int64 {
+    package var unsteadiness: Int64 {
         zip(blocks, blocks.dropFirst()).map { abs($1.time - $0.time - FrameTime.millisecond) }.max() ?? 0
     }
 
-    func run(_ seconds: Double) {
+    package func run(_ seconds: Double) {
         let end = now + Int64(seconds * 1e9)
         while true {
             // Everything that is sent until shortly after the next event is already on the wire.
@@ -74,7 +78,7 @@ final class ReceiverBench {
     }
 
     /// Delivers a finished packet right now.
-    func deliver(_ bytes: [UInt8], in slot: Int = 0, from source: UInt32 = address("192.0.2.1")) {
+    package func deliver(_ bytes: [UInt8], in slot: Int = 0, from source: UInt32 = address("192.0.2.1")) {
         edge.with(bytes) { receiver.take($0, from: source, in: slot, arrival: now) }
     }
 
@@ -97,6 +101,7 @@ final class ReceiverBench {
     }
 
     private func record(_ block: Receiver.Block) {
+        onBlock?(block)
         blocks.append(Went(time: block.time, out: now, audible: block.audible))
         for i in recorded {
             let (slot, channel) = (i / 8, i % 8)

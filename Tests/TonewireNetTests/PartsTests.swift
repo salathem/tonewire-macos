@@ -56,8 +56,13 @@ import TonewireCore
     /// Tests get a sender only where it is certain that everything stays in this computer.
     @Test func testsSendOnlyOverTheLoopback() throws {
         let sender = /\b(StreamSender|SendSocket|Transmission)\(|\bopenSocket\(/
-        for (name, code) in try code(in: Self.tests) {
-            #expect((code.firstMatch(of: sender) != nil) == (name == "LoopbackSender"), "\(name)")
+        let targets = ["TonewireNetTests", "TonewireAudioTests", "TonewireCoreTests", "TonewireTestSupport"]
+        for target in targets {
+            let sources = try code(in: Self.tests.appending(path: "../\(target)").standardizedFileURL)
+            #expect(sources.count >= 4)
+            for (name, code) in sources {
+                #expect((code.firstMatch(of: sender) != nil) == (name == "LoopbackSender"), "\(target): \(name)")
+            }
         }
     }
 
