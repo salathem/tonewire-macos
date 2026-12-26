@@ -3,6 +3,7 @@
 
 import Foundation
 import Testing
+import TonewireTestSupport
 @testable import TonewireCore
 
 /// Several streams on one timeline, in artificial time.

@@ -2,6 +2,7 @@
 // Copyright 2026 The Tonewire authors
 
 import Testing
+import TonewireTestSupport
 @testable import TonewireCore
 
 /// The header of a packet and the log of sequence numbers.

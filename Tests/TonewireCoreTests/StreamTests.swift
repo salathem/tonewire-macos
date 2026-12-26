@@ -3,6 +3,7 @@
 
 import Foundation
 import Testing
+import TonewireTestSupport
 @testable import TonewireCore
 
 /// From the packets of one stream to its sound, in artificial time. Sometimes another stream runs next to

@@ -3,6 +3,7 @@
 
 import Foundation
 import Testing
+import TonewireTestSupport
 @testable import TonewireCore
 
 /// Section 7 of the SPEC: follow the rate of a stream, without a network clock. In artificial time.

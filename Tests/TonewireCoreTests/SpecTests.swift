@@ -3,6 +3,7 @@
 
 import Foundation
 import Testing
+import TonewireTestSupport
 @testable import TonewireCore
 
 /// One test per rule of the SPEC that the other tests do not cover. "Case" is the number in the

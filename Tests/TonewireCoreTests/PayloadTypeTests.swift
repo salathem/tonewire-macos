@@ -3,6 +3,7 @@
 
 import Foundation
 import Testing
+import TonewireTestSupport
 @testable import TonewireCore
 
 /// Some talkers announce one payload type and send another (SPEC section 2, case 8 in the test list). They may

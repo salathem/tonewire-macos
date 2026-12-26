@@ -3,6 +3,7 @@
 
 import Foundation
 import Testing
+import TonewireTestSupport
 @testable import TonewireCore
 
 /// Any bytes at all, to everything that reads packets. Always the same ones, so that a failure can be

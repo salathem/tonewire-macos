@@ -3,6 +3,7 @@
 
 import Foundation
 import Testing
+import TonewireTestSupport
 @testable import TonewireCore
 
 /// Section 2 of the SPEC: a wrong format is full-scale noise in someone's ear. Case 9 in its test list.
