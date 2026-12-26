@@ -12,6 +12,9 @@ public enum NetworkProblem: Error, Hashable, Sendable {
     case noInterface
     /// Nothing arrives, and the interface has no address: probably there is no cable in it.
     case noAddress
+    /// This interface is Wi-Fi. Audio must never go out there as multicast (SPEC section 3). Only a
+    /// `StreamSender` says this.
+    case wiFi
     /// This is not a multicast address, or the port is zero.
     case unusableTarget
     /// Another program has the port and does not share it.
@@ -26,6 +29,17 @@ public enum NetworkProblem: Error, Hashable, Sendable {
         case EADDRINUSE: .portTaken
         case EACCES, EPERM: .notPermitted(number)
         default: .system(number)
+        }
+    }
+
+    /// The same for what the system says when we send.
+    init(sending number: Int32) {
+        self = switch number {
+        case ENXIO: .noInterface
+        case ENETDOWN, EADDRNOTAVAIL: .noAddress
+        // This is also how macOS answers if the user does not let the program into the local network.
+        case EHOSTUNREACH: .notPermitted(number)
+        default: NetworkProblem(number: number)
         }
     }
 }

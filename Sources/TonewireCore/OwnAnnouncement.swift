@@ -3,7 +3,7 @@
 
 /// What we say about a stream of our own. Name and numbers stay the same across restarts,
 /// so that a receiver finds it again (SPEC section 4).
-public struct OwnAnnouncement: Sendable {
+public struct OwnAnnouncement: Equatable, Sendable {
     public let id: UInt64
     public let name: String
     public let target: SendTarget
@@ -43,6 +43,23 @@ public struct OwnAnnouncement: Sendable {
         UInt32(truncatingIfNeeded: mixed(id) >> 32) & 0xFFFF_FF00
     }
 
+    /// The session number, the first one in the `o=` line. It stays the same for ever.
+    public static func session(for id: UInt64) -> UInt64 { id >> 1 }
+
+    /// How long to wait until the next announcement: ten seconds, plus or minus a random third. If there are
+    /// many announcements on the network, it is longer, so that all of them together stay near 4000 bit/s
+    /// (SPEC section 4).
+    ///
+    /// `announcements`: how many there are at the moment, ours included. `bytes`: how long this one is.
+    /// The others are taken to be as long, like in RFC 2974.
+    public static func pause(
+        announcements: Int, bytes: Int, using random: inout some RandomNumberGenerator
+    ) -> Int64 {
+        let bits = 8 * Int64(bytes) * Int64(announcements)
+        let usual = max(10 * FrameTime.second, bits * FrameTime.second / 4000)
+        return usual + Int64.random(in: -usual / 3...usual / 3, using: &random)
+    }
+
     /// SAP with SDP. `deletion`: the stream is gone. Then it only says which one.
     public func packet(deletion: Bool) -> [UInt8] {
         // Every version has its own number, and zero would mean "none" (SPEC section 4).
@@ -54,7 +71,7 @@ public struct OwnAnnouncement: Sendable {
         return bytes
     }
 
-    private var origin: String { "o=- \(id >> 1) \(version) IN IP4 \(IPv4.text(source))" }
+    private var origin: String { "o=- \(Self.session(for: id)) \(version) IN IP4 \(IPv4.text(source))" }
 
     public var sdp: String {
         let lines = [

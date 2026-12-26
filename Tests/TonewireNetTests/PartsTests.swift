@@ -1,39 +1,98 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 The Tonewire authors
 
+import CoreWLAN
 import Darwin
 import Foundation
+import SystemConfiguration
 import Testing
 import TonewireCore
 @testable import TonewireNet
 
 /// What can be checked without any packet.
 @Suite struct PartsTests {
-    /// Finding and receiving never send anything, so there must not even be a call for it. This looks into the
-    /// source, because a test can only see what happens.
-    @Test func nothingIsEverSent() throws {
+    private static let tests = URL(filePath: #filePath).deletingLastPathComponent()
+
+    /// All Swift files of a folder without their comments, by name.
+    private func code(in folder: URL) throws -> [String: String] {
+        let files = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+        return Dictionary(uniqueKeysWithValues: try files.filter { $0.pathExtension == "swift" }.map { file in
+            let code = try String(contentsOf: file, encoding: .utf8).split(separator: "\n")
+                .map { $0.prefix(upTo: $0.firstRange(of: "//")?.lowerBound ?? $0.endIndex) }.joined(separator: "\n")
+            return (file.deletingPathExtension().lastPathComponent, code)
+        })
+    }
+
+    /// Only one single file can send anything, and finding and receiving have nothing to do with it. This looks
+    /// into the source, because a test can only see what happens.
+    @Test func onlyOneFileCanSend() throws {
         let sending = /\b(send\w*|write\w*|pwrite\w*|connect\w*|aio_write|NW\w+|CFSocket\w*|URLSession)\s*[(.]/
         let options = /\bIP_MULTICAST_(IF|TTL|LOOP)\b|\bSO_BROADCAST\b/
-        func code(_ file: URL) throws -> String {
-            try String(contentsOf: file, encoding: .utf8).split(separator: "\n")
-                .map { $0.prefix(upTo: $0.firstRange(of: "//")?.lowerBound ?? $0.endIndex) }.joined(separator: "\n")
-        }
-        let tests = URL(filePath: #filePath).deletingLastPathComponent()
-        let sources = tests.appending(path: "../../Sources/TonewireNet").standardizedFileURL
-        let files = try FileManager.default.contentsOfDirectory(at: sources, includingPropertiesForKeys: nil)
-        #expect(files.count >= 10 && files.allSatisfy { $0.pathExtension == "swift" })
-        for file in files {
-            let code = try code(file)
-            #expect(code.firstMatch(of: sending) == nil, "\(file.lastPathComponent)")
-            #expect(code.firstMatch(of: options) == nil, "\(file.lastPathComponent)")
+        let sources = try code(in: Self.tests.appending(path: "../../Sources/TonewireNet").standardizedFileURL)
+        #expect(sources.count >= 15)
+        for (name, code) in sources {
+            let canSend = name == "SendSocket"
+            #expect((code.firstMatch(of: sending) != nil) == canSend, "\(name)")
+            #expect((code.firstMatch(of: options) != nil) == canSend, "\(name)")
             for line in code.split(separator: "\n") where line.contains("import ") {
                 let module = line.split(separator: " ").last.map(String.init) ?? ""
-                #expect(["Darwin", "Synchronization", "TonewireCore"].contains(module), "\(file.lastPathComponent)")
+                let mayAskTheSystem = module == "SystemConfiguration" && name == "SendPlace"
+                #expect(["Darwin", "Synchronization", "TonewireCore"].contains(module) || mayAskTheSystem, "\(name)")
             }
         }
-        // It does find what the tests themselves send with.
-        let post = try code(tests.appending(path: "Loopback.swift"))
-        #expect(post.firstMatch(of: sending) != nil && post.firstMatch(of: options) != nil)
+        func users(of word: String) -> Set<String> {
+            Set(sources.filter { $0.value.contains(word) }.keys)
+        }
+        #expect(users(of: "SendSocket") == ["SendSocket", "OutgoingStream", "Transmission"])
+        #expect(users(of: "transmit(") == ["SendSocket", "OutgoingStream", "Transmission"])
+        #expect(users(of: "OutgoingStream") == ["OutgoingStream", "Transmission"])
+        #expect(users(of: "Transmission") == ["Transmission", "StreamSender"])
+        #expect(users(of: "StreamSender") == ["StreamSender", "Transmission"])
+        // Exactly one call, and right before it the question whether that is allowed.
+        let socket = try #require(sources["SendSocket"])
+        #expect(socket.matches(of: sending).count == 1 && socket.matches(of: /isAllowed/).count == 1)
+    }
+
+    /// Tests get a sender only where it is certain that everything stays in this computer.
+    @Test func testsSendOnlyOverTheLoopback() throws {
+        let sender = /\b(StreamSender|SendSocket|Transmission)\(|\bopenSocket\(/
+        for (name, code) in try code(in: Self.tests) {
+            #expect((code.firstMatch(of: sender) != nil) == (name == "LoopbackSender"), "\(name)")
+        }
+    }
+
+    /// The hardware address that an interface uses at the moment, as `ifconfig` shows it. The one it was made
+    /// with may be another one, but no packet carries that.
+    private func usedAddress(of name: String) throws -> String? {
+        let (tool, output) = (Process(), Pipe())
+        tool.executableURL = URL(filePath: "/sbin/ifconfig")
+        tool.arguments = [name]
+        tool.standardOutput = output
+        try tool.run()
+        let text = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        tool.waitUntilExit()
+        return text.firstMatch(of: /ether ([0-9a-f:]+)/).map {
+            $0.1.uppercased().replacingOccurrences(of: ":", with: "-")
+        }
+    }
+
+    @Test("Section 3: what the system says about its interfaces") func interfaces() throws {
+        #expect(SendPlace.now("en99") == nil && !SendPlace.isWiFi("en99") && !SendPlace.isWiFi(""))
+        #expect(SendPlace.now("lo0") == SendPlace(
+            interface: if_nametoindex("lo0"), address: INADDR_LOOPBACK, hardwareAddress: nil))
+        // Another part of the system knows it too.
+        let wiFi = Set(CWWiFiClient.shared().interfaceNames() ?? [])
+        var known = 0
+        for one in SCNetworkInterfaceCopyAll() as? [SCNetworkInterface] ?? [] {
+            guard let name = SCNetworkInterfaceGetBSDName(one) as String? else { continue }
+            known += 1
+            #expect(SendPlace.isWiFi(name) == wiFi.contains(name), "\(name)")
+            // Without showing the addresses: they belong to somebody's computer.
+            let isRight = try SendPlace.hardwareAddress(of: name).map(\.text) == usedAddress(of: name)
+            #expect(isRight, "\(name)")
+        }
+        #expect(!SendPlace.isWiFi("lo0"))
+        print("Interfaces: \(known), of which Wi-Fi \(wiFi.count)")
     }
 
     @Test func placeOnTheNetwork() {

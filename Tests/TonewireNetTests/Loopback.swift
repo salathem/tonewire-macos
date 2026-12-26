@@ -16,8 +16,11 @@ enum Loopback {
     static let address = UInt32(INADDR_LOOPBACK)
     private static let range = Int.random(in: 1...254)
 
-    /// One of the groups of this run.
+    /// One of the groups of this run. Audio may never be sent there, so nobody can mistake it for a real one.
     static func group(_ number: Int) -> String { "239.255.\(range).\(number)" }
+
+    /// One to which a `StreamSender` may send.
+    static func audioGroup(_ number: Int) -> String { "239.254.\(range).\(number)" }
 
     /// One that nobody uses at the moment.
     static func freePort() -> UInt16 {
@@ -50,6 +53,18 @@ enum Loopback {
     /// With another system call it once went into the real network, without an error.
     static let interface: String = {
         let name = "lo0"
+        mustBeLoopback(name)
+        let place = NetworkPlace.now(name)
+        let probe = group(250)
+        let socket = try! GroupSocket(group: IPv4.number(probe)!, port: freePort())
+        defer { socket.close() }
+        try! socket.join(on: place!.interface)
+        precondition(memberships(probe) == [name], "It joined somewhere else")
+        return name
+    }()
+
+    /// Ends the whole program if this is any other interface, or none at all.
+    static func mustBeLoopback(_ name: String) {
         var list: UnsafeMutablePointer<ifaddrs>?
         precondition(getifaddrs(&list) == 0)
         defer { freeifaddrs(list) }
@@ -59,15 +74,9 @@ enum Loopback {
             next = entry.ifa_next
             if String(cString: entry.ifa_name) == name { isLoopback = entry.ifa_flags & UInt32(IFF_LOOPBACK) != 0 }
         }
-        let place = NetworkPlace.now(name)
-        precondition(isLoopback && place?.address == address, "\(name) is not the loopback interface")
-        let probe = group(250)
-        let socket = try! GroupSocket(group: IPv4.number(probe)!, port: freePort())
-        defer { socket.close() }
-        try! socket.join(on: place!.interface)
-        precondition(memberships(probe) == [name], "It joined somewhere else")
-        return name
-    }()
+        precondition(
+            isLoopback && NetworkPlace.now(name)?.address == address, "\(name) is not the loopback interface")
+    }
 
     /// Joins a group on the loopback interface, with a socket of another program.
     static func join(_ descriptor: Int32, _ group: String) -> Bool {

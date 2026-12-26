@@ -19,7 +19,8 @@ let package = Package(
         // Only calculates: packets, announcements, clocks. No sockets, no audio, no Apple frameworks,
         // so that it can be tested anywhere.
         .target(name: "TonewireCore", swiftSettings: optimized),
-        // Sockets: finds streams and receives them. It never sends anything, and it opens no audio device.
+        // Sockets: finds streams, receives them and sends our own. Only `SendSocket` can send anything. It opens no
+        // audio device.
         .target(name: "TonewireNet", dependencies: ["TonewireCore"], swiftSettings: optimized),
         // Talkers and sounds that both test targets use. Not part of the products.
         .target(

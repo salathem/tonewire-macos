@@ -44,6 +44,15 @@ public struct SendTarget: Hashable, Sendable {
         isForAnnouncements = true
     }
 
+    /// Without asking whether that is allowed. Only tests use it, to see that nothing goes out all the same.
+    init(unchecked group: UInt32, port: UInt16, reserved: ClosedRange<UInt32>? = nil) {
+        self.group = group
+        self.port = port
+        self.reserved = reserved
+        timeToLive = 1
+        isForAnnouncements = false
+    }
+
     /// Ask again right before every single send.
     public var isAllowed: Bool {
         if isForAnnouncements { return group == Self.announcementGroup }

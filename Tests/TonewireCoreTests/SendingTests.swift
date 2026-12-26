@@ -156,6 +156,40 @@ import TonewireTestSupport
         #expect(Array(gone[8...]) == Array(("application/sdp\0" + line).utf8))
     }
 
+    /// SPEC section 4: every ten seconds, plus or minus a random third. All together stay near 4000 bit/s.
+    @Test func announcesLessOftenIfThereAreMany() {
+        var random = SeededRandom(3)
+        for (count, seconds) in [(0, 10), (1, 10), (8, 10), (16, 10), (17, 10.2), (100, 60), (256, 153.6)] {
+            let all = (0..<2000).map { _ in
+                Double(OwnAnnouncement.pause(announcements: count, bytes: 300, using: &random)) / 1e9
+            }
+            #expect(all.min()! >= seconds * 0.6666 && all.max()! <= seconds * 1.3334)
+            // It uses the whole range, so that not everybody announces at the same time.
+            #expect(all.min()! < seconds * 0.68 && all.max()! > seconds * 1.32)
+            let bits = Double(count * 300 * 8) / (all.reduce(0, +) / 2000)
+            #expect(bits < 4100 && (count < 17 || bits > 3900), "\(count): \(bits) bit/s")
+        }
+    }
+
+    /// SPEC section 4: the source and the session number say which stream it is. The hash does not, because it
+    /// changes with every description.
+    @Test func theSessionNumberCanBeRead() {
+        for id in [0, 42, .max] as [UInt64] {
+            let read = readAnnouncement(own(id: id).packet(deletion: false))
+            #expect(read?.session == OwnAnnouncement.session(for: id) && read?.session == id >> 1)
+        }
+        #expect(readAnnouncement(own().packet(deletion: true))?.session == nil)
+        #expect(readAnnouncement(Sample.sap(Sample.sdp))?.session == 1)
+        for bad in [
+            "o=- x 0 IN IP4 192.0.2.1", "o=-", "o=", "x=- 1 0 IN IP4 192.0.2.1", "o=- -1 0 IN IP4 192.0.2.1",
+        ] {
+            let read = readAnnouncement(Sample.sap(Sample.sdp.with("o=- 1 0 IN IP4 192.0.2.1", bad)))
+            #expect(read != nil && read?.session == nil && read?.streams == [Sample.stream], "\(bad)")
+        }
+        // Only the one at the top counts.
+        #expect(readAnnouncement(Sample.sap(Sample.sdp + "o=- 9 0 IN IP4 192.0.2.1\r\n"))?.session == 1)
+    }
+
     private let clockName = "ptp=IEEE1588-2008:00-00-5E-00-53-01-00-00:0"
 
     /// SPEC section 4: a talker must not name a clock it does not follow.

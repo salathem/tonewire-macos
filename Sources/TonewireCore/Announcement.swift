@@ -47,6 +47,9 @@ public struct Announcement: Equatable, Sendable {
     public let id: UInt64
     /// The address it names as its source.
     public let source: UInt32
+    /// The first number in its `o=` line. Together with `source` it says which stream this is, also after
+    /// its description has changed. `nil`: there is no such number.
+    public let session: UInt64?
     /// The talker withdraws it. Then `streams` is empty.
     public let isDeletion: Bool
     public let streams: [Stream]
@@ -64,7 +67,7 @@ public struct Announcement: Equatable, Sendable {
         source = UInt32(truncatingIfNeeded: id)
         isDeletion = raw[0] & 0x04 != 0
         guard !isDeletion else {
-            streams = []
+            (session, streams) = (nil, [])
             return
         }
         // The second byte is the length of the authentication data, which nobody here can check.
@@ -78,9 +81,9 @@ public struct Announcement: Equatable, Sendable {
             while start < raw.count, [0, 10, 13].contains(raw[start]) { start += 1 }
         }
         guard raw[start...].starts(with: "v=0".utf8),
-              let streams = Self.read(String(decoding: raw[start...], as: UTF8.self))
+              let content = Self.read(String(decoding: raw[start...], as: UTF8.self))
         else { return nil }
-        self.streams = streams
+        (session, streams) = content
     }
 
     /// One `m` line and what follows it.
@@ -96,8 +99,9 @@ public struct Announcement: Equatable, Sendable {
 
     /// Every line is one letter, an equals sign and the rest. What comes before the first
     /// `m` line applies to all sections.
-    private static func read(_ text: String) -> [Stream]? {
+    private static func read(_ text: String) -> (session: UInt64?, streams: [Stream])? {
         var name = ""
+        var session: UInt64?
         var group: Substring?
         var clock: String?
         var sections: [Section] = []
@@ -110,6 +114,8 @@ public struct Announcement: Equatable, Sendable {
             switch line.first {
             case "s" where sections.isEmpty:
                 name = cleaned(rest)
+            case "o" where sections.isEmpty:
+                session = words.dropFirst().first.flatMap { UInt64($0) }
             case "c":
                 // `IN IP4 239.69.1.2/32`, the part after the slash may be missing.
                 guard words.count == 3, words[1] == "IP4",
@@ -140,7 +146,7 @@ public struct Announcement: Equatable, Sendable {
             }
         }
         let streams = sections.compactMap { stream($0, name: name, group: group, clock: clock) }
-        return Array(streams.prefix(streamLimit))
+        return (session, Array(streams.prefix(streamLimit)))
     }
 
     /// `nil`: no audio we could receive.

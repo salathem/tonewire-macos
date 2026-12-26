@@ -92,7 +92,7 @@ struct GroupSocket: Sendable {
         return setsockopt(descriptor, IPPROTO_IP, option, &request, socklen_t(MemoryLayout<group_req>.size)) == 0
     }
 
-    private static func address(_ address: in_addr, _ port: UInt16) -> sockaddr_in {
+    static func address(_ address: in_addr, _ port: UInt16) -> sockaddr_in {
         sockaddr_in(
             sin_len: UInt8(MemoryLayout<sockaddr_in>.size), sin_family: sa_family_t(AF_INET),
             sin_port: port.bigEndian, sin_addr: address, sin_zero: (0, 0, 0, 0, 0, 0, 0, 0))
