@@ -1,0 +1,36 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 The Tonewire authors
+
+/// What a listener can say about one stream (SPEC section 5).
+public enum StreamState: Equatable, Sendable {
+    /// Nothing has come yet, or it is still being checked. That takes about one second.
+    case searching
+    case playing
+    /// Packets arrive, but for two seconds there was no sound in them.
+    case silent
+    /// It was there, but nothing has come for one second, or it is being checked again.
+    case gone
+    /// It sends this many channels, not as many as expected.
+    case otherChannels(Int)
+    /// It sends this many frames per second, not 48 000.
+    case otherRate(Int)
+    /// Packets arrive in a format we cannot play.
+    case unreadable
+}
+
+public struct StreamStatus: Equatable, Sendable {
+    public var state = StreamState.searching
+    /// Packets that never came.
+    public var lost = 0
+    /// Packets that came after their turn.
+    public var late = 0
+    /// Its timestamps do not match those of the other streams.
+    public var hasOwnTime = false
+
+    public init(state: StreamState = .searching, lost: Int = 0, late: Int = 0, hasOwnTime: Bool = false) {
+        self.state = state
+        self.lost = lost
+        self.late = late
+        self.hasOwnTime = hasOwnTime
+    }
+}

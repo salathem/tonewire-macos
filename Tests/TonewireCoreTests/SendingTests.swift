@@ -44,7 +44,7 @@ import Testing
     @Test func suggestsOnlyWhatIsAllowed() {
         var random = SeededRandom(1)
         var all: Set<UInt32> = []
-        for _ in 0..<20_000 { all.insert(SendTarget.suggestion(using: &random)) }
+        for _ in 0..<20_000 { all.insert(SendTarget.suggestion(reserved: reserved, using: &random) ?? 0) }
         #expect(all.allSatisfy { group in
             SendTarget.isAllowed(group, reserved: reserved) && group >> 16 == address("239.69.0.0") >> 16
                 && (1...254).contains(group & 255)
@@ -53,20 +53,43 @@ import Testing
         #expect(IPv4.text(address("239.69.7.250")) == "239.69.7.250")
     }
 
+    /// SPEC section 3: the range must be configurable.
+    @Test func suggestsFromTheRangeOfTheUser() {
+        var random = SeededRandom(2)
+        func suggest(_ first: String, _ last: String) -> UInt32? {
+            SendTarget.suggestion(in: address(first)...address(last), reserved: reserved, using: &random)
+        }
+        #expect(suggest("239.1.2.3", "239.1.2.3") == address("239.1.2.3"))
+        for _ in 0..<1000 {
+            // Half of it belongs to another device, or to the announcements.
+            #expect(suggest("239.100.0.0", "239.101.255.255").map { $0 >> 16 } == address("239.101.0.0") >> 16)
+            #expect(suggest("239.254.0.0", "239.255.255.255").map { $0 >> 16 } == address("239.254.0.0") >> 16)
+        }
+        // Nothing in there is allowed.
+        for (first, last) in [
+            ("239.100.0.0", "239.100.255.255"), ("239.255.0.0", "239.255.255.255"), ("192.0.2.0", "192.0.2.255"),
+            ("239.1.2.255", "239.1.3.0"),
+        ] {
+            #expect(suggest(first, last) == nil, "\(first)")
+        }
+    }
+
     private func own(
-        _ name: String = "In-ear café", clock: String? = nil, id: UInt64 = 42, version: UInt64 = 3_976_000_000
+        _ name: String = "In-ear café", clock: OwnClock = .free(port: nil), id: UInt64 = 42,
+        version: UInt64 = 3_976_000_000, format: SampleFormat = .l24, channels: Int = 2, timeToLive: UInt8 = 1
     ) -> OwnAnnouncement {
-        OwnAnnouncement(
-            id: id, name: name, group: address("239.69.7.250"), port: 5004, source: address("192.0.2.7"),
-            clock: clock, version: version)
+        let target = SendTarget(
+            group: address("239.69.7.250"), port: 5004, reserved: reserved, timeToLive: timeToLive)!
+        return OwnAnnouncement(
+            id: id, name: name, target: target, source: address("192.0.2.7"), format: format, channels: channels,
+            clock: clock, version: version)!
     }
 
     @Test func ourAnnouncementCanBeRead() throws {
         let here = try #require(readAnnouncement(own().packet(deletion: false)))
         let gone = try #require(readAnnouncement(own().packet(deletion: true)))
         #expect(here.streams == [
-            .init(name: "In-ear café", group: "239.69.7.250", port: 5004, channels: 2, rate: 48_000, isL24: true,
-                  clock: nil),
+            .init(name: "In-ear café", group: "239.69.7.250", port: 5004, channels: 2, rate: 48_000, format: .l24),
         ])
         #expect(gone.isDeletion && gone.id == here.id && here.source == address("192.0.2.7"))
         // The same id always gives the same numbers, another id gives others.
@@ -75,6 +98,39 @@ import Testing
         #expect(OwnAnnouncement.ssrcBase(for: 42) == OwnAnnouncement.ssrcBase(for: 42))
         #expect(OwnAnnouncement.ssrcBase(for: 42) != OwnAnnouncement.ssrcBase(for: 43))
         #expect(OwnAnnouncement.ssrcBase(for: 42) & 0xFF == 0)
+    }
+
+    /// SPEC section 2: L24 or L16 with 1 to 8 channels.
+    @Test func announcesOnlyFormatsWeMaySend() throws {
+        for format in [.l24, .l16] as [SampleFormat] {
+            for channels in 1...8 {
+                let one = own(format: format, channels: channels)
+                #expect(one.sdp.contains("\r\na=rtpmap:98 \(format.name)/48000/\(channels)\r\n"))
+                let read = readAnnouncement(one.packet(deletion: false))?.streams.first
+                #expect(read?.format == format && read?.channels == channels && read?.offeredFormats == 1)
+            }
+        }
+        func make(_ target: SendTarget, _ format: SampleFormat, _ channels: Int) -> OwnAnnouncement? {
+            OwnAnnouncement(
+                id: 1, name: "", target: target, source: address("192.0.2.7"), format: format, channels: channels,
+                clock: .free(port: nil), version: 1)
+        }
+        let good = try #require(target("239.69.1.2"))
+        #expect(make(good, .l24, 1) != nil && make(good, .l24, 0) == nil && make(good, .l16, 9) == nil)
+        #expect(make(good, .other("L20"), 2) == nil && make(good, .other("L24"), 2) == nil)
+        // Audio never goes where the announcements are.
+        #expect(make(SendTarget(), .l24, 2) == nil)
+    }
+
+    /// SPEC section 3: the TTL can be changed, and the description says what the socket does.
+    @Test func theTimeToLiveIsInTheDescription() throws {
+        for timeToLive in 1...255 as ClosedRange<UInt8> {
+            let one = own(timeToLive: timeToLive)
+            #expect(one.target.timeToLive == timeToLive)
+            #expect(one.sdp.contains("\r\nc=IN IP4 239.69.7.250/\(timeToLive)\r\n"))
+        }
+        #expect(target("239.69.1.2")?.timeToLive == 1 && SendTarget().timeToLive == 255)
+        #expect(SendTarget(group: address("239.69.1.2"), port: 5004, reserved: nil, timeToLive: 0) == nil)
     }
 
     /// SPEC section 4, RFC 2974 and RFC 8866: whoever changes something says so with a new hash
@@ -90,7 +146,7 @@ import Testing
         // Who it is stays the same, only the version rises.
         let line = "o=- 21 3976000000 IN IP4 192.0.2.7\r\n"
         #expect(own().sdp.hasPrefix("v=0\r\n" + line))
-        let next = own(clock: "ptp=x", version: 3_976_000_001).sdp
+        let next = own("Another", version: 3_976_000_001).sdp
         #expect(next.contains("o=- 21 3976000001 IN IP4 192.0.2.7\r\n"))
         // A deletion names exactly the version that was valid last, and holds only this one line.
         let gone = own().packet(deletion: true)
@@ -98,20 +154,55 @@ import Testing
         #expect(Array(gone[8...]) == Array(("application/sdp\0" + line).utf8))
     }
 
+    private let clockName = "ptp=IEEE1588-2008:00-00-5E-00-53-01-00-00:0"
+
     /// SPEC section 4: a talker must not name a clock it does not follow.
-    @Test func saysOnlyWhatIsTrue() {
-        let clock = "ptp=IEEE1588-2008:00-00-5E-00-53-01-00-00:0"
-        let free = own().sdp
-        let following = own(clock: clock).sdp
-        #expect(free.contains("a=ts-refclk:private\r\na=mediaclk:sender\r\n") && !free.contains("direct"))
-        #expect(following.contains("a=ts-refclk:\(clock)\r\na=mediaclk:direct=0\r\n"))
-        #expect(!following.contains("sender"))
-        let read = readAnnouncement(own(clock: "ptp=x").packet(deletion: false))
-        #expect(read?.streams.first?.clock == "ptp=x")
+    @Test func saysOnlyWhatIsTrue() throws {
+        let port = try #require(MACAddress([0, 0, 0x5E, 0, 0x53, 1]))
+        let free = own(clock: .free(port: port)).sdp
+        let unnamed = own().sdp
+        let following = own(clock: .following(try #require(PTPClock(announced: clockName)))).sdp
+        #expect(free.contains("a=ts-refclk:localmac=00-00-5E-00-53-01\r\na=mediaclk:sender\r\n"))
+        #expect(unnamed.contains("a=ts-refclk:local\r\na=mediaclk:sender\r\n"))
+        #expect(following.contains("a=ts-refclk:\(clockName)\r\na=mediaclk:direct=0\r\n"))
+        #expect(!free.contains("direct") && !free.contains("ptp") && !unnamed.contains("ptp"))
+        #expect(!following.contains("sender") && !following.contains("local"))
+        #expect([free, unnamed, following].allSatisfy { !$0.contains("private") })
+        // Only a network clock is one that others can follow too.
+        #expect(readAnnouncement(Sample.sap(free))?.streams.first?.clock == nil)
+        #expect(readAnnouncement(Sample.sap(following))?.streams.first?.clock == clockName)
         for line in [
             "m=audio 5004 RTP/AVP 98", "a=rtpmap:98 L24/48000/2", "a=ptime:1", "c=IN IP4 239.69.7.250/1", "t=0 0",
         ] {
             #expect(free.contains(line + "\r\n"))
+        }
+    }
+
+    /// Half a name, or one that was cut off, could stand for another clock.
+    @Test func onlyFullClockNames() {
+        #expect(PTPClock(announced: clockName)?.name == clockName)
+        #expect(PTPClock(announced: "ptp=IEEE1588-2008:00-00-5e-00-53-01-00-00:127") != nil)
+        for bad in [
+            "", "ptp=", "ptp=x", "ptp=IEEE1588-2008", "ptp=IEEE1588-2008:traceable", "localmac=00-00-5E-00-53-01",
+            "ptp=IEEE1588-2008:00-00-5E-00-53-01-00-00", "ptp=IEEE1588-2008:00-00-5E-00-53-01-00-00:",
+            "ptp=IEEE1588-2008:00-00-5E-00-53-01-00-00:128", "ptp=IEEE1588-2008:00-00-5E-00-53-01-00-00:+1",
+            "ptp=IEEE1588-2008:00-00-5E-00-53-01-00:0", "ptp=IEEE1588-2008:00-00-5E-00-53-01-00-0:0",
+            "ptp=IEEE1588-2008:00-00-5E-00-53-01-00-00-+1:0", "ptp=IEEE1588-2008:00-00-5E-00-53-01-00-xx:0",
+            "ptp=IEEE1588-2008:00-00-5E-00-53-01-00-00:0:0", "ptp=IEEE1588-2008:00-00-5E-00-53-01-00-00:0 ",
+            "ptp=IEEE1588-2002:00-00-5E-00-53-01-00-00:0", "ptp=IEEE1588-2008:00-00-5E-00-53-01-00-00-xx:0",
+        ] {
+            #expect(PTPClock(announced: bad) == nil, "\(bad)")
+        }
+    }
+
+    @Test func onlyRealHardwareAddresses() {
+        #expect(MACAddress([0, 0, 0x5E, 0, 0x53, 0xAF])?.text == "00-00-5E-00-53-AF")
+        // The loopback interface, everybody, a group, and too few or too many bytes.
+        for bad in [
+            [0, 0, 0, 0, 0, 0], [255, 255, 255, 255, 255, 255], [1, 0, 0x5E, 1, 2, 3], [0, 0, 0x5E, 0, 0x53],
+            [0, 0, 0x5E, 0, 0x53, 1, 0], [],
+        ] as [[UInt8]] {
+            #expect(MACAddress(bad) == nil, "\(bad)")
         }
     }
 

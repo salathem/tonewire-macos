@@ -25,9 +25,25 @@ import Testing
                 let sdp = Sample.sdp.with("L24/48000/2", "\(format)/48000/\(channels)")
                 let stream = readAnnouncement(Sample.sap(sdp))?.streams.first
                 #expect(stream?.channels == channels && stream?.rate == 48_000, "\(format) \(channels)")
-                #expect(stream?.isL24 == (format == "L24"))
+                #expect(stream?.format.name == format && stream?.offeredFormats == 1)
             }
         }
+    }
+
+    @Test("Section 2: a listener can tell whether a description offers exactly one format")
+    func exactlyOneFormat() {
+        func offered(_ types: String, _ lines: String...) -> Int? {
+            let sdp = Sample.sdp.with("RTP/AVP 96", "RTP/AVP " + types)
+                .with("a=ptime:1\r\n", lines.map { "a=rtpmap:\($0)\r\n" }.joined())
+            return readAnnouncement(Sample.sap(sdp))?.streams.first?.offeredFormats
+        }
+        #expect(offered("96") == 1 && offered("96", "97 L16/48000/2") == 1)
+        #expect(offered("96 97", "97 L16/48000/2") == 2 && offered("97 96 98", "97 L16/48000/2") == 3)
+        // One without a name, or one that has a fixed meaning, is a second format too.
+        #expect(offered("96 97") == 2 && offered("10 96") == 2)
+        // The same one twice is still one. But whoever explains it in two ways offers two.
+        #expect(offered("96 96") == 1 && offered("96", "96 L24/48000/2") == 1)
+        #expect(offered("96", "96 L16/48000/3") == 2)
     }
 
     // MARK: Section 3, addresses
@@ -58,16 +74,22 @@ import Testing
 
     // MARK: Section 4, finding streams
 
-    private let own = OwnAnnouncement(
-        id: 42, name: "Monitor mix", group: address("239.69.10.1"), port: 5004, source: address("192.0.2.10"),
-        clock: nil, version: 1)
+    /// Writes exactly the example in the SPEC, if the hardware address is the one given there.
+    private func own(
+        _ port: MACAddress? = nil, id: UInt64 = 2_469_135_780, version: UInt64 = 3_999_000_001
+    ) -> OwnAnnouncement {
+        OwnAnnouncement(
+            id: id, name: "Monitor mix",
+            target: SendTarget(group: address("239.69.10.1"), port: 5004, reserved: nil)!,
+            source: address("192.0.2.10"), format: .l24, channels: 2, clock: .free(port: port), version: version)!
+    }
 
     @Test("Section 4: our own payload type field ends with exactly one zero byte")
     func strictPayloadTypeField() {
-        let bytes = own.packet(deletion: false)
+        let bytes = own().packet(deletion: false)
         #expect(bytes[0] == 0x20 && bytes[1] == 0 && Array(bytes[4..<8]) == [192, 0, 2, 10])
-        #expect(Array(bytes[8...]) == Array(("application/sdp\0" + own.sdp).utf8))
-        #expect(own.sdp.hasPrefix("v=0\r\n") && own.sdp.hasSuffix("\r\n"))
+        #expect(Array(bytes[8...]) == Array(("application/sdp\0" + own().sdp).utf8))
+        #expect(own().sdp.hasPrefix("v=0\r\n") && own().sdp.hasSuffix("\r\n"))
     }
 
     /// After 32768 versions the numbers start again. Two ids, because only for one of them the
@@ -77,10 +99,7 @@ import Testing
         for id in [2, 1] as [UInt64] {
             var hashes: Set<Int> = []
             for version in 0..<32_768 as Range<UInt64> {
-                let bytes = OwnAnnouncement(
-                    id: id, name: "", group: own.group, port: own.port, source: own.source, clock: nil,
-                    version: version
-                ).packet(deletion: true)
+                let bytes = own(id: id, version: version).packet(deletion: true)
                 hashes.insert(Int(bytes[2]) << 8 | Int(bytes[3]))
             }
             #expect(hashes.count == 32_768 && !hashes.contains(0))
@@ -105,7 +124,7 @@ import Testing
             let sdp = Sample.sdp.with("239.69.10.1", "239.69.\(source).\(hash)")
             list.take(try #require(readAnnouncement(Sample.sap(sdp, hash: hash, source: source))), at: 0)
         }
-        #expect(list.list(at: 1).map(\.group) == ["239.69.1.1", "239.69.2.1", "239.69.2.2"])
+        #expect(list.list(at: 1).map(\.stream.group) == ["239.69.1.1", "239.69.2.1", "239.69.2.2"])
     }
 
     @Test("Section 4: missing lines and any clock offset are no reason to reject")
@@ -120,7 +139,7 @@ import Testing
         }
     }
 
-    @Test("Section 4: the example in the SPEC can be read")
+    @Test("Section 4: the example in the SPEC can be read, and we write exactly the same")
     func exampleFromTheSpec() {
         let sdp = [
             "v=0", "o=- 1234567890 3999000001 IN IP4 192.0.2.10", "s=Monitor mix", "c=IN IP4 239.69.10.1/1",
@@ -128,6 +147,7 @@ import Testing
             "a=ts-refclk:localmac=00-00-5E-00-53-01", "a=mediaclk:sender", "a=recvonly", "",
         ].joined(separator: "\r\n")
         #expect(readAnnouncement(Sample.sap(sdp))?.streams == [Sample.stream])
+        #expect(own(MACAddress([0, 0, 0x5E, 0, 0x53, 1])).sdp == sdp)
     }
 
     /// The damaged ones come from another source. A damaged copy from the same source can look
@@ -153,27 +173,28 @@ import Testing
         }
         // Otherwise this test would prove nothing.
         #expect(understood > 100)
-        #expect(list.list(at: 2).contains(Sample.stream))
+        #expect(list.list(at: 2).contains { $0.stream == Sample.stream })
     }
-
-    // MARK: Known gaps between this code and the SPEC
-    //
-    // These fail as soon as the code follows the SPEC. Then remove `withKnownIssue`.
 
     @Test("Section 4, case 4: a stream announced only every 5 minutes stays in the list")
     func rareAnnouncements() throws {
         let announcement = try #require(readAnnouncement(Sample.sap(Sample.sdp)))
-        withKnownIssue("Streams are removed after 60 seconds, the SPEC says one hour or longer") {
-            var list = AnnouncementList()
-            list.take(announcement, at: 0)
-            #expect(list.list(at: 299 * FrameTime.second) == [Sample.stream])
+        var list = AnnouncementList()
+        for round in 0..<20 as Range<Int64> {
+            let time = round * 300 * FrameTime.second
+            list.take(announcement, at: time)
+            #expect(list.list(at: time + 59 * FrameTime.second) == [.init(stream: Sample.stream, seenRecently: true)])
+            for later in [60, 299] as [Int64] {
+                let entries = list.list(at: time + later * FrameTime.second)
+                #expect(entries == [.init(stream: Sample.stream, seenRecently: false)])
+            }
         }
     }
 
     @Test("Section 4: a free-running talker names its clock as localmac or local")
     func freeRunningClock() {
-        withKnownIssue("We write ts-refclk:private") {
-            #expect(own.sdp.contains("a=ts-refclk:local"))
-        }
+        let port = MACAddress([0, 0, 0x5E, 0, 0x53, 1])
+        #expect(own(port).sdp.contains("\r\na=ts-refclk:localmac=00-00-5E-00-53-01\r\n"))
+        #expect(own(nil).sdp.contains("\r\na=ts-refclk:local\r\n"))
     }
 }

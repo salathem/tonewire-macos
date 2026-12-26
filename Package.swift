@@ -4,6 +4,10 @@
 
 import PackageDescription
 
+/// Always optimized, also in debug builds. Real-time threads run this code, and without optimization
+/// Swift allocates memory even for a simple loop. The tests check that it does not.
+let optimized: [SwiftSetting] = [.unsafeFlags(["-O"], .when(configuration: .debug))]
+
 let package = Package(
     name: "tonewire-macos",
     platforms: [.macOS(.v26)],
@@ -11,9 +15,9 @@ let package = Package(
         .library(name: "TonewireCore", targets: ["TonewireCore"]),
     ],
     targets: [
-        // Only calculates: packets and announcements. No sockets, no audio, no Apple frameworks,
+        // Only calculates: packets, announcements, clocks. No sockets, no audio, no Apple frameworks,
         // so that it can be tested anywhere.
-        .target(name: "TonewireCore"),
-        .testTarget(name: "TonewireCoreTests", dependencies: ["TonewireCore"]),
+        .target(name: "TonewireCore", swiftSettings: optimized),
+        .testTarget(name: "TonewireCoreTests", dependencies: ["TonewireCore"], swiftSettings: optimized),
     ]
 )

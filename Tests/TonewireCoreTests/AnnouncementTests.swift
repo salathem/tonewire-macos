@@ -43,7 +43,7 @@ import Testing
         #expect(a.streams.isEmpty && !a.isDeletion && a.source == address("192.0.2.1"))
         let real = try #require(with("\r\n", driver.with("239.255.255.255", "239.69.10.1")))
         #expect(real.streams == [
-            .init(name: "Mac (AES67)", group: "239.69.10.1", port: 5004, channels: 8, rate: 48_000, isL24: true,
+            .init(name: "Mac (AES67)", group: "239.69.10.1", port: 5004, channels: 8, rate: 48_000, format: .l24,
                   clock: clock),
         ])
         for separator in ["\0", "\n", "\r\n", "\0\0", "\r\n\0", ""] {
@@ -56,7 +56,12 @@ import Testing
 
     @Test func reportsOtherFormatsAsTheyAre() {
         #expect(stream("L24/48000/2", "L24/96000/8")?.rate == 96_000)
-        #expect(stream("L24/48000/2", "L16/48000/2")?.isL24 == false)
+        #expect(stream("L24/48000/2", "L16/48000/2")?.format == .l16)
+        #expect(stream("L24/48000/2", "l24/48000/2")?.format == .l24)
+        #expect(stream("L24/48000/2", "AM824/48000/2")?.format == .other("AM824"))
+        let long = stream("L24/48000/2", String(repeating: "L24", count: 100) + "\u{202E}/48000/2")?.format
+        #expect(long == .other(String(repeating: "L24", count: 21) + "L"))
+        #expect([.l24, .l16, .other("x")].map(\SampleFormat.name) == ["L24", "L16", "x"])
         #expect(stream("L24/48000/2", "L24/48000")?.channels == 1)
         #expect(stream("s=Monitor mix", "s=")?.name == "239.69.10.1")
         // No audio, no multicast address, impossible numbers.
@@ -75,7 +80,8 @@ import Testing
             "m=audio 5006/2 RTP/AVP 98 99", "c=IN IP4 239.69.1.1/32/2", "a=rtpmap:99 L24/48000/8", "",
         ].joined(separator: "\r\n")
         let second = Announcement.Stream(
-            name: "Monitor mix", group: "239.69.1.1", port: 5006, channels: 8, rate: 48_000, isL24: true)
+            name: "Monitor mix", group: "239.69.1.1", port: 5006, channels: 8, rate: 48_000, format: .l24,
+            offeredFormats: 2)
         #expect(readAnnouncement(Sample.sap(two))?.streams == [Sample.stream, second])
     }
 
@@ -88,6 +94,12 @@ import Testing
         let position = try #require(bytes.firstRange(of: Array("Moni".utf8))).lowerBound
         bytes[position] = 0xFF
         #expect(readAnnouncement(bytes)?.streams.first?.name == "\u{FFFD}onitor mix")
+        // The name of the clock comes from the network too.
+        func clock(_ name: String) -> String? {
+            stream("a=recvonly", "a=ts-refclk:ptp=" + name)?.clock
+        }
+        #expect(clock(long) == "ptp=" + String(repeating: "Ä", count: 60))
+        #expect(clock("IEEE\u{7}1588\u{202E} ") == "ptp=IEEE 1588")
     }
 
     @Test func damagedOnesDoNotCrash() {
@@ -117,6 +129,7 @@ import Testing
         }
     }
 
+    /// SPEC section 4: after a minute it is only marked, and it is removed much later.
     @Test func theListForgets() throws {
         var list = AnnouncementList()
         let second = FrameTime.second
@@ -124,17 +137,20 @@ import Testing
             let sdp = Sample.sdp.with("Monitor mix", name).with("239.69.10.1", group)
             return try #require(readAnnouncement(Sample.sap(sdp, first: first, hash: hash)))
         }
+        func recent(_ list: inout AnnouncementList, _ time: Int64) -> [String] {
+            list.list(at: time).filter(\.seenRecently).map(\.stream.name)
+        }
         list.take(try a("B", "239.69.0.2", hash: 2), at: 0)
         list.take(try a("A", "239.69.0.1", hash: 1), at: 30 * second)
-        #expect(list.list(at: 59 * second).map(\.name) == ["A", "B"])
-        #expect(list.list(at: 61 * second).map(\.name) == ["A"])
+        #expect(recent(&list, 59 * second) == ["A", "B"] && recent(&list, 61 * second) == ["A"])
+        #expect(list.list(at: 61 * second).map(\.stream.name) == ["A", "B"])
         // The same hash with a new name, then another hash for the same address, then a deletion.
         list.take(try a("C", "239.69.0.1", hash: 1), at: 62 * second)
-        #expect(list.list(at: 62 * second).map(\.name) == ["C"])
+        #expect(recent(&list, 62 * second) == ["C"])
         list.take(try a("D", "239.69.0.1", hash: 9), at: 63 * second)
-        #expect(list.list(at: 63 * second).map(\.name) == ["D"])
+        #expect(recent(&list, 63 * second) == ["D"])
         list.take(try a("D", "239.69.0.1", hash: 9, first: 0x24), at: 64 * second)
-        #expect(list.list(at: 64 * second).map(\.name) == ["C"])
+        #expect(recent(&list, 64 * second) == ["C"])
         // A console may announce dozens of streams, also ones nobody needs. All of them are listed.
         var console = AnnouncementList()
         for i in 0..<33 {
@@ -142,13 +158,76 @@ import Testing
         }
         #expect(console.list(at: 12 * second).count == 33)
         // Flooded: the number stays limited.
-        for i in 0..<1000 {
-            let (high, low) = (UInt8(i >> 8), UInt8(i & 255))
-            let sdp = Sample.sdp.with("239.69.10.1", "239.69.\(high).\(low)")
-            let bytes = [0x20, 0, high, low, 192, 0, 2, 5] + Array(sdp.utf8)
-            list.take(try #require(readAnnouncement(bytes)), at: 65 * second)
+        for i in 0..<1000 { list.take(numbered(i), at: 65 * second) }
+        #expect(list.list(at: 65 * second).count == 256)
+    }
+
+    /// Every number has its own hash, address and port.
+    private func numbered(_ i: Int, first: UInt8 = 0x20) -> Announcement {
+        let (high, low) = (UInt8(i >> 8), UInt8(i & 255))
+        let sdp = Sample.sdp.with("239.69.10.1", "239.70.\(high).\(low)").with("Monitor mix", "Number \(i)")
+        return readAnnouncement([first, 0, high, low, 192, 0, 2, 5] + Array(sdp.utf8))!
+    }
+
+    /// SPEC section 4: after one hour, or after ten times the interval if that is longer.
+    @Test func whenAStreamIsRemoved() {
+        let minute = 60 * FrameTime.second
+        /// How many minutes after the last announcement it is still listed.
+        func kept(_ minutes: [Int64]) -> Int64 {
+            var list = AnnouncementList()
+            for time in minutes { list.take(numbered(1), at: time * minute) }
+            return (0...).first { list.list(at: (minutes.last! + $0) * minute).isEmpty }!
         }
-        #expect(list.list(at: 65 * second).count <= 256)
+        #expect(kept([0]) == 60 && kept([0, 5]) == 60 && kept([0, 6]) == 60)
+        #expect(kept([0, 7]) == 70 && kept([0, 20, 40, 60]) == 200)
+        // One of them was lost, or each arrives twice, because it comes over two networks.
+        #expect(kept([0, 10, 30]) == 200 && kept([0, 0, 10, 10, 20, 20]) == 100)
+        // An outage of 50 minutes is soon forgotten.
+        #expect(kept([0, 1, 51]) == 500 && kept([0, 1, 51, 52, 53, 54, 55]) == 60)
+        // It had already been removed, and nobody looked: the time in between is not an interval.
+        #expect(kept([0, 5, 500]) == 60)
+    }
+
+    /// Only a stream that was not seen recently makes room for a new one, and the oldest goes first.
+    @Test func aFullListMakesRoom() {
+        let second = FrameTime.second
+        var list = AnnouncementList()
+        for i in 0..<256 { list.take(numbered(i), at: Int64(i) * second / 10) }
+        func names(_ time: Int64) -> Set<String> { Set(list.list(at: time).map(\.stream.name)) }
+        list.take(numbered(500), at: 59 * second)
+        #expect(names(59 * second).count == 256 && !names(59 * second).contains("Number 500"))
+        // The first one is a minute old, but it was just announced again. So the second one goes.
+        list.take(numbered(0), at: 59 * second)
+        list.take(numbered(500), at: 61 * second)
+        let now = names(61 * second)
+        #expect(now.count == 256 && now.isSuperset(of: ["Number 0", "Number 2", "Number 500"]))
+        #expect(!now.contains("Number 1"))
+        // A known one is always welcome.
+        list.take(numbered(200), at: 62 * second)
+        #expect(list.list(at: 62 * second).contains { $0.stream.name == "Number 200" && $0.seenRecently })
+        // Those that would be removed anyway go together, not one by one.
+        let later = 2 * AnnouncementList.keptFor
+        list.take(numbered(501), at: later)
+        #expect(names(later) == ["Number 501"])
+    }
+
+    /// The talker renamed its stream and later ended it. The old name must not come back.
+    @Test func anOldDescriptionDoesNotComeBack() throws {
+        let minute = 60 * FrameTime.second
+        var list = AnnouncementList()
+        func a(_ name: String, hash: UInt8, first: UInt8 = 0x20) throws -> Announcement {
+            let sdp = Sample.sdp.with("Monitor mix", name)
+            return try #require(readAnnouncement(Sample.sap(sdp, first: first, hash: hash)))
+        }
+        list.take(numbered(7), at: 0)
+        list.take(try a("Old", hash: 1), at: 0)
+        for i in 1...30 as ClosedRange<Int64> { list.take(try a("New", hash: 2), at: i * minute) }
+        #expect(list.list(at: 30 * minute).map(\.stream.name) == ["New", "Number 7"])
+        list.take(try a("New", hash: 2, first: 0x24), at: 31 * minute)
+        #expect(list.list(at: 31 * minute).map(\.stream.name) == ["Number 7"])
+        // Deleting something unknown changes nothing.
+        list.take(try a("New", hash: 2, first: 0x24), at: 32 * minute)
+        #expect(list.list(at: 32 * minute).count == 1)
     }
 
     /// About 200 streams fit into a single announcement. Each would be a line in the window.
@@ -164,5 +243,10 @@ import Testing
             list.take(one, at: 0)
         }
         #expect(list.list(at: 0).count == 256)
+        // What was seen recently comes first, even if its name comes last.
+        let late = Sample.sdp.with("Monitor mix", "Zebra")
+        list.take(try #require(readAnnouncement(Sample.sap(late, hash: 1))), at: 100 * FrameTime.second)
+        let entries = list.list(at: 100 * FrameTime.second)
+        #expect(entries.count == 256 && entries.filter(\.seenRecently).map(\.stream.name) == ["Zebra"])
     }
 }

@@ -4,28 +4,32 @@
 /// What we say about a stream of our own. Name and numbers stay the same across restarts,
 /// so that a receiver finds it again (SPEC section 4).
 public struct OwnAnnouncement: Sendable {
-    /// The clock we follow, as its talker names it (`ptp=IEEE1588-2008:…`).
-    /// `nil`: we set the pace ourselves, or we do not know the clock.
-    public let clock: String?
     public let id: UInt64
     public let name: String
-    public let group: UInt32
-    public let port: UInt16
+    public let target: SendTarget
     /// The address it is sent from.
     public let source: UInt32
+    public let format: SampleFormat
+    public let channels: Int
+    public let clock: OwnClock
     /// Must rise with every change, otherwise a receiver may miss it.
     public let version: UInt64
 
     public static let payloadType: UInt8 = 98
 
-    public init(
-        id: UInt64, name: String, group: UInt32, port: UInt16, source: UInt32, clock: String?,
-        version: UInt64
+    /// `nil`: this target is not for audio, or we may not send this format. Allowed are L24 and L16
+    /// with 1 to 8 channels, always at 48 kHz and in packets of 1 ms (SPEC section 2).
+    public init?(
+        id: UInt64, name: String, target: SendTarget, source: UInt32, format: SampleFormat, channels: Int,
+        clock: OwnClock, version: UInt64
     ) {
+        guard !target.isForAnnouncements, [.l24, .l16].contains(format), (1...8).contains(channels)
+        else { return nil }
         self.id = id
-        self.group = group
-        self.port = port
+        self.target = target
         self.source = source
+        self.format = format
+        self.channels = channels
         self.clock = clock
         self.version = version
         // One line stays one line, whatever someone types as a name.
@@ -53,24 +57,16 @@ public struct OwnAnnouncement: Sendable {
     private var origin: String { "o=- \(id >> 1) \(version) IN IP4 \(IPv4.text(source))" }
 
     public var sdp: String {
-        var lines = [
+        let lines = [
             "v=0",
             origin,
             "s=\(name)",
-            "c=IN IP4 \(IPv4.text(group))/1",
+            "c=IN IP4 \(IPv4.text(target.group))/\(target.timeToLive)",
             "t=0 0",
-            "m=audio \(port) RTP/AVP \(Self.payloadType)",
-            "a=rtpmap:\(Self.payloadType) L24/48000/2",
+            "m=audio \(target.port) RTP/AVP \(Self.payloadType)",
+            "a=rtpmap:\(Self.payloadType) \(format.name)/\(FrameTime.rate)/\(channels)",
             "a=ptime:1",
-        ]
-        // `direct=0` means: our timestamps are those of the clock. We only claim that
-        // if we have the name of the clock from the stream we follow.
-        if let clock {
-            lines += ["a=ts-refclk:\(clock)", "a=mediaclk:direct=0"]
-        } else {
-            lines += ["a=ts-refclk:private", "a=mediaclk:sender"]
-        }
-        lines.append("a=recvonly")
+        ] + clock.lines + ["a=recvonly"]
         return lines.joined(separator: "\r\n") + "\r\n"
     }
 

@@ -12,24 +12,31 @@ public struct Announcement: Equatable, Sendable {
         public let port: UInt16
         public let channels: Int
         public let rate: Int
-        /// `false` only means "not L24". It does not mean L16.
-        public let isL24: Bool
+        /// The first one of those it offers that has a name.
+        public let format: SampleFormat
+        /// How many formats the description offers, also those without a name. Only with exactly one
+        /// may a listener play packets of another payload type, after checking them (SPEC section 2).
+        public let offeredFormats: Int
         /// The network clock it follows, as the talker names it (`ptp=IEEE1588-2008:…`).
         /// `nil`: it names none.
-        public var clock: String?
+        public let clock: String?
 
         public init(
-            name: String, group: String, port: UInt16, channels: Int, rate: Int, isL24: Bool,
-            clock: String? = nil
+            name: String, group: String, port: UInt16, channels: Int, rate: Int, format: SampleFormat,
+            offeredFormats: Int = 1, clock: String? = nil
         ) {
             self.name = name
             self.group = group
             self.port = port
             self.channels = channels
             self.rate = rate
-            self.isL24 = isL24
+            self.format = format
+            self.offeredFormats = offeredFormats
             self.clock = clock
         }
+
+        /// Two streams cannot share it.
+        var address: String { "\(group):\(port)" }
     }
 
     /// Recognises a repeated announcement: its source **and** its hash. The hash alone is not
@@ -41,6 +48,7 @@ public struct Announcement: Equatable, Sendable {
     public let isDeletion: Bool
     public let streams: [Stream]
 
+    /// For the name of the stream, of its clock and of its format.
     private static let nameLimit = 64
     /// No more are taken from one announcement. Usually every stream has its own.
     private static let streamLimit = 32
@@ -78,7 +86,9 @@ public struct Announcement: Equatable, Sendable {
         var port: UInt16?
         var payloadTypes: [Substring] = []
         var formats: [Substring: [Substring]] = [:]
-        var clock: Substring?
+        /// So often it says something else about a payload type it has already explained.
+        var contradictions = 0
+        var clock: String?
     }
 
     /// Every line is one letter, an equals sign and the rest. What comes before the first
@@ -86,7 +96,7 @@ public struct Announcement: Equatable, Sendable {
     private static func read(_ text: String) -> [Stream]? {
         var name = ""
         var group: Substring?
-        var clock: Substring?
+        var clock: String?
         var sections: [Section] = []
         let lines = text.split { $0.isNewline || $0 == "\0" }
         guard lines.first == "v=0" else { return nil }
@@ -116,9 +126,11 @@ public struct Announcement: Equatable, Sendable {
                 // `rtpmap:96 L24/48000/8`
                 guard words.count == 2 else { continue }
                 let payloadType = words[0].dropFirst("rtpmap:".count)
-                sections[sections.count - 1].formats[payloadType] = words[1].split(separator: "/")
+                let format = words[1].split(separator: "/")
+                let old = sections[sections.count - 1].formats.updateValue(format, forKey: payloadType)
+                if let old, old != format { sections[sections.count - 1].contradictions += 1 }
             case "a" where rest.hasPrefix("ts-refclk:ptp="):
-                let named = rest.dropFirst("ts-refclk:".count)
+                let named = cleaned(rest.dropFirst("ts-refclk:".count))
                 if sections.isEmpty { clock = named } else { sections[sections.count - 1].clock = named }
             default:
                 continue
@@ -130,7 +142,7 @@ public struct Announcement: Equatable, Sendable {
 
     /// `nil`: no audio we could receive.
     private static func stream(
-        _ section: Section, name: String, group: Substring?, clock: Substring?
+        _ section: Section, name: String, group: Substring?, clock: String?
     ) -> Stream? {
         guard let port = section.port, port > 0,
               let address = section.group ?? group, IPv4.isMulticast(address),
@@ -148,12 +160,13 @@ public struct Announcement: Equatable, Sendable {
             port: port,
             channels: channels,
             rate: rate,
-            isL24: format[0].uppercased() == "L24",
-            clock: (section.clock ?? clock).map(String.init)
+            format: SampleFormat(name: format[0]),
+            offeredFormats: Set(section.payloadTypes).count + section.contradictions,
+            clock: section.clock ?? clock
         )
     }
 
-    /// The name ends up in a window: nothing invisible, and not endless (SPEC section 4).
+    /// Names end up in a window: nothing invisible, and not endless (SPEC section 4).
     static func cleaned(_ text: Substring) -> String {
         let visible = text.unicodeScalars.map { scalar in
             let category = scalar.properties.generalCategory
