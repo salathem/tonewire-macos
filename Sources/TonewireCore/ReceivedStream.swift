@@ -4,7 +4,7 @@
 /// One stream from the network: orders its packets, counts what is missing and keeps the sound until
 /// it is its turn. Where something is missing it fades out, and fades in again after that.
 ///
-/// It belongs to a receiver that puts it on a timeline. All positions here are frames on that timeline.
+/// It belongs to a `Receiver` that puts it on a timeline. All positions here are frames on that timeline.
 /// Everything runs on the thread that also takes the packets: no locks, no waiting, and memory only
 /// when it is created.
 ///
@@ -25,8 +25,8 @@ struct ReceivedStream {
     private static let fadeOutStep: Float = 1 / 47.9
     private static let fadeInStep: Float = 1 / 240
 
-    /// It should have this many channels. 0: nothing is expected here.
-    private(set) var wantedChannels = 0
+    /// What should arrive here. `nil`: nothing.
+    private(set) var expected: ExpectedStream?
     /// This many can be heard at the moment.
     private(set) var channels = 0
 
@@ -49,6 +49,7 @@ struct ReceivedStream {
     private var payloadType: UInt8 = 0
     /// Per packet.
     private var frames = 0
+    private var bytesPerSample = 3
     private var log = SequenceLog()
     /// In so many packets in a row the sequence number and the timestamp moved by different amounts.
     private var jumps = 0
@@ -81,9 +82,11 @@ struct ReceivedStream {
 
     // MARK: The format
 
-    private var format = FormatProbe()
-    /// 1: fully open. Below that it was not clear until just now whether it is L24.
+    private var format = FormatCheck(.l24)
+    /// 1: fully open. Below that it was not clear until just now whether it is the right format.
     private var opening: Float = 1
+    /// The same for the first of every three channels, if it could be heard before the others.
+    private var firstOpening: Float = 1
 
     // MARK: The ring
 
@@ -117,28 +120,32 @@ struct ReceivedStream {
     // MARK: - Who sends
 
     /// Forgets who sends. What is already here still plays to its end.
-    mutating func startOver(channels: Int) {
-        if channels != wantedChannels {
+    mutating func startOver(expecting new: ExpectedStream?) {
+        if new != expected {
             (lastAnything, hasPlayed, unusable, late, peak) = (nil, false, 0, 0, 0)
             (lastArrival, outages, lastOutage) = (Self.never, 0, 0)
             log = SequenceLog()
         }
-        wantedChannels = channels
+        expected = new
         isAccepted = false
         missingSince = nil
         probe = nil
         refusal = nil
     }
 
+    /// The same once more, because something about it is wrong now.
+    mutating func startOver() { startOver(expecting: expected) }
+
     /// How many frames this packet has, if the missing talker still sends the same as before.
     func framesAsBefore(_ packet: RTPPacket) -> Int? {
-        guard missingSince != nil, channels == wantedChannels, isSame(packet) else { return nil }
+        guard missingSince != nil, channels == expected?.channels, isSame(packet) else { return nil }
         return frames
     }
 
     /// Same talker, same payload type, same length.
     private func isSame(_ packet: RTPPacket) -> Bool {
-        packet.ssrc == ssrc && packet.payloadType == payloadType && packet.audio.count == 3 * channels * frames
+        packet.ssrc == ssrc && packet.payloadType == payloadType
+            && packet.audio.count == bytesPerSample * channels * frames
     }
 
     /// It is heard from this packet on.
@@ -147,7 +154,7 @@ struct ReceivedStream {
     /// that goes out. `format`: what the check knows about it; `nil`: what we knew still holds.
     mutating func begin(
         at frame: Int64, _ packet: RTPPacket, frames: Int, punctual: Int64, position: Int64,
-        format: FormatProbe?, _ arrival: Int64
+        format: FormatCheck?, _ arrival: Int64
     ) {
         (ssrc, payloadType, self.frames) = (packet.ssrc, packet.payloadType, frames)
         (nextTimestamp, end) = (packet.timestamp, frame)
@@ -156,11 +163,13 @@ struct ReceivedStream {
         log.start(at: packet.sequenceNumber &- 1)
         jumps = 0
         if let format { self.format = format }
+        bytesPerSample = self.format.bytesPerSample
         opening = self.format.isCleared ? 1 : 0
+        firstOpening = self.format.isFirstCleared ? 1 : 0
         self.punctual = SlidingMinimum()
         self.punctual.take(punctual, at: arrival)
         frameNumbers.update(repeating: -1, count: Self.capacity)
-        channels = wantedChannels
+        channels = expected?.channels ?? 0
         lastSound = arrival
         refusal = nil
         isAccepted = true
@@ -203,8 +212,8 @@ struct ReceivedStream {
     /// its packets are as long as before but have other frames and channels.
     var keepsJumping: Bool { jumps > 3 }
 
-    /// Ask before `take`. `false`: it is L16 and would be loud noise.
-    mutating func isL24(_ packet: RTPPacket, _ raw: UnsafeRawBufferPointer) -> Bool {
+    /// Ask before `take`. `false`: it is another format and would be loud noise.
+    mutating func isInFormat(_ packet: RTPPacket, _ raw: UnsafeRawBufferPointer) -> Bool {
         format.take(raw, packet.audio, frames: frames, channels: channels)
     }
 
@@ -229,29 +238,37 @@ struct ReceivedStream {
         }
         // It did not play at all before `playsFrom`.
         if frame < position, frame >= playsFrom { late += 1 }
+        // After a jump its packets may have other frames and channels than before. L24 with four channels
+        // and 16 frames is as long as L16 with two and 48. So L16 waits for the next packet.
+        guard !format.isL16 || jumps == 0 else { return }
         // What is too late does not go out any more, and there is no room for what is too far ahead.
         let from = Int(min(max(0, position - frame), Int64(frames)))
         let to = Int(min(Int64(frames), max(0, position + Int64(Self.capacity) - 256 - frame)))
         guard from < to else { return }
 
-        let isCleared = format.isCleared
+        let (isCleared, isFirstCleared) = (format.isCleared, format.isFirstCleared)
         var highest: UInt32 = 0
+        var highestHeard: UInt32 = 0
         for i in from..<to {
-            if isCleared, opening < 1 { opening = min(1, opening + Self.fadeInStep) }
-            let factor: Float = !isCleared ? 0 : opening < 1 ? Self.curve(opening) : 1
+            let factor = isCleared ? Self.open(&opening) : 0
+            let firstFactor = isFirstCleared ? Self.open(&firstOpening) : factor
             let place = Int((frame + Int64(i)) & Self.mask)
             frameNumbers[place] = frame + Int64(i)
             for channel in 0..<channels {
-                let b = packet.audio.lowerBound + 3 * (i * channels + channel)
+                let b = packet.audio.lowerBound + bytesPerSample * (i * channels + channel)
                 // At the very top of the word the sign comes along by itself.
-                let word = UInt32(raw[b]) << 24 | UInt32(raw[b + 1]) << 16 | UInt32(raw[b + 2]) << 8
+                var word = UInt32(raw[b]) << 24 | UInt32(raw[b + 1]) << 16
+                if bytesPerSample == 3 { word |= UInt32(raw[b + 2]) << 8 }
                 let value = Int32(bitPattern: word) >> 8
                 highest = max(highest, value.magnitude)
-                samples[channel * Self.capacity + place] = Float(value) / 8_388_608 * factor
+                let isFirst = isFirstCleared && channel % 3 == 0
+                if isCleared || isFirst { highestHeard = max(highestHeard, value.magnitude) }
+                let heard = isFirst ? firstFactor : factor
+                samples[channel * Self.capacity + place] = Float(value) / 8_388_608 * heard
             }
         }
         if highest > 0 { lastSound = arrival }
-        if isCleared { peak = max(peak, Float(highest) / 8_388_608) }
+        peak = max(peak, Float(highestHeard) / 8_388_608)
     }
 
     /// Did anything come in the last 20 ms?
@@ -327,6 +344,13 @@ struct ReceivedStream {
         }
     }
 
+    /// Goes on by one frame, and says how much of it is heard.
+    private static func open(_ opening: inout Float) -> Float {
+        guard opening < 1 else { return 1 }
+        opening = min(1, opening + fadeInStep)
+        return opening < 1 ? curve(opening) : 1
+    }
+
     /// Soft at both ends.
     private static func curve(_ x: Float) -> Float { x * x * (3 - 2 * x) }
 
@@ -336,7 +360,10 @@ struct ReceivedStream {
     var talker: (ssrc: UInt32, payloadType: UInt8)? { isAccepted ? (ssrc, payloadType) : nil }
 
     func status(at now: Int64) -> StreamStatus {
-        StreamStatus(state: state(at: now), lost: log.missing, late: late, hasOwnTime: isAccepted && offset != 0)
+        let isUnannounced = isAccepted && expected?.isUnannounced(payloadType) == true
+        return StreamStatus(
+            state: state(at: now), lost: log.missing, late: late, hasOwnTime: isAccepted && offset != 0,
+            unannouncedPayloadType: isUnannounced ? payloadType : nil)
     }
 
     private func state(at now: Int64) -> StreamState {

@@ -5,7 +5,7 @@
 ///
 /// The number of channels follows from the length of the packets and from how far their timestamps are
 /// apart. How fast the frames come shows in their times of arrival over one second. The stream stays
-/// silent for that long.
+/// silent for that long, and at least for 100 packets (SPEC section 2).
 struct StreamProbe {
     enum Finding: Equatable {
         case undecided
@@ -16,8 +16,10 @@ struct StreamProbe {
     private static let rates = [
         8000, 16_000, 24_000, 32_000, 44_100, 48_000, 88_200, 96_000, 176_400, 192_000,
     ]
-    /// It must be right this many times in a row.
-    private static let minimumMatches = 8
+    /// Length and timestamp must be right this many times in a row.
+    private static let minimumMatches = 100
+    /// After so many we know its length well enough to look into the packets.
+    private static let minimumToRead = 8
     /// For this long after a later packet an earlier one can still arrive.
     private static let overtakenLimit = 20 * FrameTime.millisecond
     /// 10 ms at 192 kHz.
@@ -49,10 +51,14 @@ struct StreamProbe {
     /// When the current burst began, and how punctual the most punctual packet before it was.
     private var burstStart: Int64
     private var startBeforeBurst = Int64.max
-    /// Whether it is L24 at all.
-    private(set) var format = FormatProbe()
+    /// Whether it is the expected format at all.
+    private(set) var format: FormatCheck
+    private let expected: SampleFormat
 
-    init(_ packet: RTPPacket, _ arrival: Int64) {
+    /// `expected`: L24 or L16.
+    init(_ packet: RTPPacket, _ arrival: Int64, expected: SampleFormat) {
+        self.expected = expected
+        format = FormatCheck(expected)
         ssrc = packet.ssrc
         payloadType = packet.payloadType
         length = packet.audio.count
@@ -87,7 +93,7 @@ struct StreamProbe {
             // it is no audio we know.
             (length, measuringSince, frames, distance) = (packet.audio.count, arrival, 0, 0)
             (start, matches, startBeforeBurst) = (.max, 0, .max)
-            format = FormatProbe()
+            format = FormatCheck(expected)
             return arrival - since >= 2 * FrameTime.second ? .unreadable : .undecided
         }
         matches += 1
@@ -105,11 +111,13 @@ struct StreamProbe {
             return .undecided
         }
         start = min(start, here)
-        guard matches >= Self.minimumMatches else { return .undecided }
-        guard length % (3 * frames) == 0 else { return .unreadable }
-        let channels = length / (3 * frames)
+        guard matches >= Self.minimumToRead else { return .undecided }
+        let perChannel = format.bytesPerSample * frames
+        guard length % perChannel == 0 else { return .unreadable }
+        let channels = length / perChannel
         // L16 with six channels is just as long as L24 with four.
         guard format.take(raw, packet.audio, frames: frames, channels: channels) else { return .unreadable }
+        guard matches >= Self.minimumMatches, !format.isInDoubt else { return .undecided }
         return rate(after: arrival - measuringSince).map { .known(channels: channels, rate: $0) } ?? .undecided
     }
 

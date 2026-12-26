@@ -64,8 +64,8 @@ struct FormatProbe {
     private var evidence = 0
     private var changes = false
     private var pairs = InlineArray<4, Pair>(repeating: Pair())
-    /// One bit for every value that `high` has already had.
-    private var seen = InlineArray<4, UInt64>(repeating: 0)
+    /// The values that `high` has already had.
+    private var seen = ByteSet()
 
     /// Two channels in L24, or three in L16, over one block.
     private struct Pair {
@@ -76,8 +76,8 @@ struct FormatProbe {
         /// The second value in L24 was zero in every frame.
         var secondIsSilent = true
         var last: UInt8?
-        /// One bit for every value of `high`.
-        var values = InlineArray<4, UInt64>(repeating: 0)
+        /// Of `high`.
+        var values = ByteSet()
         /// Squares of the steps: the second value in L24, and the third in L16.
         var second24 = 0
         var third16 = 0
@@ -89,12 +89,7 @@ struct FormatProbe {
             if now.b24 != 0 { secondIsSilent = false }
             if let last, last != now.low { changes = true }
             last = now.low
-            values[Int(now.high >> 6)] |= 1 << UInt64(now.high & 63)
-        }
-
-        var differentValues: Int {
-            values[0].nonzeroBitCount + values[1].nonzeroBitCount + values[2].nonzeroBitCount
-                + values[3].nonzeroBitCount
+            _ = values.insert(now.high)
         }
     }
 
@@ -108,24 +103,24 @@ struct FormatProbe {
         let low: UInt8
 
         init(_ raw: UnsafeRawBufferPointer, _ start: Int) {
-            let first = Self.word(raw, start)
+            let first = raw.word(at: start)
             high = raw[start + 3]
             low = raw[start + 2]
             a24 = first << 8 | Int(raw[start + 2])
-            b24 = Self.word(raw, start + 3) << 8 | Int(raw[start + 5])
+            b24 = raw.word(at: start + 3) << 8 | Int(raw[start + 5])
             a16 = first << 8
-            b16 = Self.word(raw, start + 2) << 8
-            c16 = Self.word(raw, start + 4) << 8
-        }
-
-        private static func word(_ raw: UnsafeRawBufferPointer, _ start: Int) -> Int {
-            Int(Int16(bitPattern: UInt16(raw[start]) << 8 | UInt16(raw[start + 1])))
+            b16 = raw.word(at: start + 2) << 8
+            c16 = raw.word(at: start + 4) << 8
         }
 
         var isZero: Bool { a24 == 0 && b24 == 0 }
-        /// Read as L16, the second value lies between -127 and 126. The two ends do not count:
-        /// a clipped sound in L24 would be there too.
-        var isOnlySign: Bool { low == (high >= 128 ? 0xFF : 0) && high != 0x7F && high != 0x80 }
+        var isOnlySign: Bool { FormatProbe.isOnlySign(low, of: high) }
+    }
+
+    /// Read as L16, the value of these two bytes lies between -127 and 126. The two ends do not count:
+    /// a clipped sound in L24 would be there too.
+    static func isOnlySign(_ byte: UInt8, of next: UInt8) -> Bool {
+        byte == (next >= 128 ? 0xFF : 0) && next != 0x7F && next != 0x80
     }
 
     /// `false`: it is L16. Nobody may hear this packet.
@@ -157,7 +152,7 @@ struct FormatProbe {
             let isDice = pair.steps > 0 && pair.third16 >= pair.steps * Self.diceFrom
             if isDice {
                 dice[number] += 1
-            } else if pair.isOnlySign, pair.changes, pair.differentValues >= Self.quietValues {
+            } else if pair.isOnlySign, pair.changes, pair.values.count >= Self.quietValues {
                 isSuspicious = true
                 quiet[number] += 1
             }
@@ -193,12 +188,12 @@ struct FormatProbe {
         var start = audio.lowerBound + 6 * number
         var pair = pairs[number]
         var before = SixBytes(raw, start)
-        var wasNew = isNew(before.high)
+        var wasNew = seen.insert(before.high)
         pair.take(before)
         for _ in 1..<frames {
             start += 3 * channels
             let now = SixBytes(raw, start)
-            let nowNew = isNew(now.high)
+            let nowNew = seen.insert(now.high)
             let (a, b) = (now.a24 - before.a24, now.b24 - before.b24)
             let (c, d, e) = (now.a16 - before.a16, now.b16 - before.b16, now.c16 - before.c16)
             // At most 2⁵⁰ per step, and 9000 bytes hold fewer than 2¹¹ steps: this never overflows.
@@ -222,17 +217,34 @@ struct FormatProbe {
         pairs[number] = pair
     }
 
-    private mutating func isNew(_ byte: UInt8) -> Bool {
-        let slot = Int(byte >> 6)
+    private mutating func startBlock() {
+        (frames, all24, all16, new24, new16, evidence, changes) = (0, 0, 0, 0, 0, 0, false)
+        seen = ByteSet()
+        pairs = InlineArray(repeating: Pair())
+    }
+}
+
+/// Which values of a byte have come so far.
+struct ByteSet {
+    private var bits = InlineArray<4, UInt64>(repeating: 0)
+
+    /// `true`: this one is new.
+    mutating func insert(_ byte: UInt8) -> Bool {
+        let place = Int(byte >> 6)
         let bit: UInt64 = 1 << UInt64(byte & 63)
-        guard seen[slot] & bit == 0 else { return false }
-        seen[slot] |= bit
+        guard bits[place] & bit == 0 else { return false }
+        bits[place] |= bit
         return true
     }
 
-    private mutating func startBlock() {
-        (frames, all24, all16, new24, new16, evidence, changes) = (0, 0, 0, 0, 0, 0, false)
-        seen = InlineArray(repeating: 0)
-        pairs = InlineArray(repeating: Pair())
+    var count: Int {
+        bits[0].nonzeroBitCount + bits[1].nonzeroBitCount + bits[2].nonzeroBitCount + bits[3].nonzeroBitCount
+    }
+}
+
+extension UnsafeRawBufferPointer {
+    /// The signed number of 16 bits that starts here.
+    func word(at start: Int) -> Int {
+        Int(Int16(bitPattern: UInt16(self[start]) << 8 | UInt16(self[start + 1])))
     }
 }

@@ -7,6 +7,8 @@
 public struct AnnouncementList: Sendable {
     public struct Entry: Equatable, Sendable {
         public let stream: Announcement.Stream
+        /// The address its announcement names as the source.
+        public let source: UInt32
         /// `false`: show it as "not seen recently". It may well be there: some talkers repeat
         /// themselves only every few minutes.
         public let seenRecently: Bool
@@ -20,6 +22,7 @@ public struct AnnouncementList: Sendable {
     private static let limit = 256
 
     private struct Heard {
+        let source: UInt32
         var last: Int64
         var streams: [Announcement.Stream]
         /// The last few gaps between two announcements. The longest one counts: an announcement that
@@ -40,9 +43,9 @@ public struct AnnouncementList: Sendable {
         guard !new.isDeletion else { return remove(new.id, at: time) }
         if let known = heard[new.id], !known.isExpired(at: time) {
             let gaps = (known.gaps + [time - known.last]).suffix(4)
-            heard[new.id] = Heard(last: time, streams: new.streams, gaps: Array(gaps))
+            heard[new.id] = Heard(source: new.source, last: time, streams: new.streams, gaps: Array(gaps))
         } else if heard[new.id] != nil || makeRoom(at: time) {
-            heard[new.id] = Heard(last: time, streams: new.streams)
+            heard[new.id] = Heard(source: new.source, last: time, streams: new.streams)
         }
     }
 
@@ -84,7 +87,7 @@ public struct AnnouncementList: Sendable {
         for (_, heard) in newestFirst {
             let isRecent = heard.isRecent(at: now)
             for stream in heard.streams where known.insert(stream.address).inserted {
-                let entry = Entry(stream: stream, seenRecently: isRecent)
+                let entry = Entry(stream: stream, source: heard.source, seenRecently: isRecent)
                 if isRecent { recent.append(entry) } else { older.append(entry) }
             }
         }

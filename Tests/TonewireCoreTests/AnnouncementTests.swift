@@ -44,7 +44,7 @@ import Testing
         let real = try #require(with("\r\n", driver.with("239.255.255.255", "239.69.10.1")))
         #expect(real.streams == [
             .init(name: "Mac (AES67)", group: "239.69.10.1", port: 5004, channels: 8, rate: 48_000, format: .l24,
-                  clock: clock),
+                  payloadType: 98, clock: clock),
         ])
         for separator in ["\0", "\n", "\r\n", "\0\0", "\r\n\0", ""] {
             #expect(with(separator, Sample.sdp)?.streams == [Sample.stream])
@@ -81,7 +81,7 @@ import Testing
         ].joined(separator: "\r\n")
         let second = Announcement.Stream(
             name: "Monitor mix", group: "239.69.1.1", port: 5006, channels: 8, rate: 48_000, format: .l24,
-            offeredFormats: 2)
+            payloadType: 99, offeredFormats: 2)
         #expect(readAnnouncement(Sample.sap(two))?.streams == [Sample.stream, second])
     }
 

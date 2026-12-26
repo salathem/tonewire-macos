@@ -54,7 +54,7 @@ import Testing
         }
     }
 
-    // MARK: False packets into an honest stream
+    // MARK: False packets into honest streams
     //
     // **Where the limit is.** A packet has no checksum over its sound. Whoever hits the SSRC, the payload
     // type and a timestamp that has its turn decides what is heard in these frames. Nobody can tell that from
@@ -65,116 +65,215 @@ import Testing
     // the sound in every false packet is as quiet as the honest one. In the other it is wrong too, and then
     // the loudest packet that could be read sets the limit.
 
+    @Test("Section 2: false packets never make the sound louder, and it comes back", arguments: 0..<Self.rounds)
+    func falsePackets(number: Int) {
+        let round = Round(number)
+        guard let problem = round.problem(with: round.wrong) else { return }
+        Issue.record("\(problem)\nWhich packets does it need? TONEWIRE_ROUND=\(number) swift test --filter replay")
+    }
+
+    /// More rounds than usual: `TONEWIRE_ROUNDS=3000 swift test --filter falsePackets`
+    private static let rounds = setting("TONEWIRE_ROUNDS") ?? 60
+    private static let replayed = setting("TONEWIRE_ROUND")
+    private static func setting(_ name: String) -> Int? {
+        ProcessInfo.processInfo.environment[name].flatMap { Int($0) }
+    }
+
+    /// Plays one round again and leaves out whatever the problem does not need. Prints what is left.
+    @Test(.enabled(if: replayed != nil)) func replay() throws {
+        let round = Round(try #require(Self.replayed))
+        guard round.problem(with: round.wrong) != nil else { return }
+        let few = shrunk(round.wrong, tries: 300) { round.problem(with: $0) != nil }
+        let talkers = round.talkers.sorted { $0.key < $1.key }.map { slot, talker in
+            "honest in slot \(slot): \(talker.channels) channels, \(talker.frames) frames, \(talker.bits) bits, "
+                + "sequence number \(talker.sequenceNumber), timestamp \(talker.firstTimestamp)"
+        }
+        let packets = few.map { packet in
+            let hex = packet.bytes.map { ($0 < 16 ? "0" : "") + String($0, radix: 16) }.joined()
+            return "at \(Round.before + packet.time) ms in slot \(packet.slot) from "
+                + "\(IPv4.text(packet.source)): \(hex)"
+        }
+        let problem = round.problem(with: few) ?? "It no longer happens"
+        Issue.record("\(([problem] + talkers + packets).joined(separator: "\n"))")
+    }
+
+    @Test func shrinkingKeepsWhatMatters() {
+        #expect(shrunk(Array(0..<100), tries: 1000) { $0.contains(17) && $0.contains(63) } == [17, 63])
+        #expect(shrunk(Array(0..<100), tries: 1000) { _ in true } == [])
+        #expect(shrunk([1, 2, 3], tries: 0) { _ in true } == [1, 2, 3])
+    }
+}
+
+/// Leaves out what is not needed for the problem: first large pieces, then smaller and smaller ones.
+private func shrunk<T>(_ all: [T], tries: Int, stillHappens: ([T]) -> Bool) -> [T] {
+    var few = all
+    var length = max(1, all.count / 2)
+    var left = tries
+    while left > 0 {
+        var start = 0
+        var hasShrunk = false
+        while start < few.count, left > 0 {
+            var fewer = few
+            fewer.removeSubrange(start..<min(start + length, few.count))
+            left -= 1
+            if stillHappens(fewer) { (few, hasShrunk) = (fewer, true) } else { start += length }
+        }
+        if hasShrunk { continue }
+        if length == 1 { break }
+        length /= 2
+    }
+    return few
+}
+
+/// Two honest streams with a quiet sine, and false packets in between. Everything follows from its number.
+private struct Round {
+    struct WrongPacket {
+        /// In milliseconds after the attack began.
+        let time: Int
+        let slot: Int
+        let source: UInt32
+        let bytes: [UInt8]
+    }
+
     private static let level = 0.05
-    /// In milliseconds. The stream is first checked for a good second.
-    private static let before = 1200
+    /// In milliseconds. The streams are first checked for a good second.
+    static let before = 1200
     private static let attack = 1125
 
-    @Test("Section 2: false packets never make the sound louder, and it comes back", arguments: 0..<60)
-    func falsePackets(round: Int) {
-        var random = SeededRandom(UInt64(round) &* 0x9E37_79B9)
-        let changesSound = round % 2 == 1
-        let talker = TestTalker(
-            channels: [8, 2].randomElement(using: &random)!,
-            frames: [48, 48, 48, 16, 96].randomElement(using: &random)!,
-            sequenceNumber: UInt16.random(in: 0...65_535, using: &random),
-            firstTimestamp: UInt32.random(in: 0...UInt32.max, using: &random), sound: sine(level: Self.level))
-        let wrong = Self.falsePackets(for: talker, changesSound: changesSound, using: &random)
+    private(set) var talkers: [Int: TestTalker] = [:]
+    private var expected: [Int: ExpectedStream] = [:]
+    private(set) var wrong: [WrongPacket] = []
 
-        let bench = StreamBench(talker, record: Array(0..<talker.channels))
+    init(_ number: Int) {
+        var random = SeededRandom(UInt64(number) &* 0x9E37_79B9)
+        let changesSound = number % 2 == 1
+        for slot in 0...1 {
+            var talker = TestTalker(ssrc: slot == 0 ? 0x1234_5678 : 0x8765_4321, sound: sine(level: Self.level))
+            // Every third one is L16, also with channels that look like L24.
+            talker.bits = Int.random(in: 0..<3, using: &random) == 0 ? 16 : 24
+            talker.channels = slot == 1 ? 2 : talker.bits == 24 ? 8 : [2, 3, 6].randomElement(using: &random)!
+            talker.frames = (slot == 0 ? [48, 48, 48, 16, 96] : [48, 48, 12]).randomElement(using: &random)!
+            talker.sequenceNumber = UInt16.random(in: 0...65_535, using: &random)
+            // Mostly both follow the same clock.
+            let hasOwnTime = slot == 0 || Int.random(in: 0..<3, using: &random) == 0
+            talker.firstTimestamp = hasOwnTime
+                ? UInt32.random(in: 0...UInt32.max, using: &random) : talkers[0]!.firstTimestamp
+            talkers[slot] = talker
+            // By hand, or announced: with the right payload type, or with a wrong one.
+            if let announced = [nil, 99, 96].randomElement(using: &random)! as UInt8? {
+                let stream = Announcement.Stream(
+                    name: "", group: "239.69.10.1", port: 5004, channels: talker.channels, rate: 48_000,
+                    format: talker.stream.format, payloadType: announced)
+                expected[slot] = ExpectedStream(stream, announcedBy: talker.source)
+            }
+        }
+        for _ in 0..<[1, 3, 10, 50, 300, 1500].randomElement(using: &random)! {
+            let time = Int.random(in: 0..<Self.attack, using: &random)
+            let slot = Int.random(in: 0...1, using: &random)
+            let talker = talkers[slot]!
+            // Mostly what has its turn now, or a neighbour of that.
+            let off = Int.random(in: 0..<4, using: &random) == 0
+                ? Int.random(in: -40...40, using: &random) : Int.random(in: -1...2, using: &random)
+            var bytes = Self.honest(talker, max(0, (Self.before + time) * 48 / talker.frames - 1 + off))
+            if changesSound { Self.changeSound(&bytes, using: &random) }
+            if bytes.count >= 12, !changesSound || Bool.random(using: &random) {
+                Self.changeHeader(&bytes, of: talker, using: &random)
+            }
+            let source = Int.random(in: 0..<4, using: &random) == 0 ? address("192.0.2.66") : talker.source
+            wrong.append(WrongPacket(time: time, slot: slot, source: source, bytes: bytes))
+        }
+        if Int.random(in: 0..<3, using: &random) == 0 {
+            // A second talker on the same address, all the time. Sometimes even with the same SSRC.
+            var other = talkers[0]!
+            if Int.random(in: 0..<5, using: &random) > 0 { other.ssrc = 99 }
+            other.sequenceNumber = UInt16.random(in: 0...65_535, using: &random)
+            other.firstTimestamp = UInt32.random(in: 0...UInt32.max, using: &random)
+            other.sound = sine(from: 300, level: changesSound ? 0.9 : Self.level)
+            for time in stride(from: 0, to: Self.attack, by: max(1, other.frames / 48)) {
+                let bytes = Self.honest(other, time * 48 / other.frames)
+                wrong.append(WrongPacket(time: time, slot: 0, source: other.source, bytes: bytes))
+            }
+        }
+        // At the same time the order stays as it came about.
+        wrong = wrong.enumerated()
+            .sorted { ($0.element.time, $0.offset) < ($1.element.time, $1.offset) }.map(\.element)
+    }
+
+    private static func honest(_ talker: TestTalker, _ number: Int) -> [UInt8] {
+        talker.bytes(
+            Int64(number * talker.frames), talker.sequenceNumber &+ UInt16(truncatingIfNeeded: number))
+    }
+
+    /// `nil`: all is well.
+    func problem(with wrong: [WrongPacket]) -> String? {
+        let recorded = talkers.flatMap { slot, talker in (0..<talker.channels).map { slot * 8 + $0 } }
+        let bench = ReceiverBench(talkers, expecting: expected, record: Set(recorded))
+        var arePlaying: Bool { (0...1).allSatisfy { bench.state($0) == .playing } }
         bench.run(Double(Self.before) / 1000)
-        #expect(bench.state == .playing)
-        var loudest = Float(Self.level)
+        guard arePlaying else { return "Not everything plays even before the first false packet" }
+        // What is cut off to 16 bits is always rounded down.
+        var loudest = Float(Self.level) + 1 / 32_768
         var next = 0
-        func check(_ milliseconds: Int) -> Bool {
+        func problem(after milliseconds: Int) -> String? {
             bench.forget()
             bench.run(Double(milliseconds) / 1000)
-            let highest = bench.heard.values.map { $0.map(abs).max() ?? 0 }.max() ?? 0
-            // Written this way, "not a number" fails too.
-            if highest <= loudest * 1.0001 { return true }
-            Issue.record("\(highest) at \(bench.second) s, but at most \(loudest) was asked for")
-            return false
+            // Written this way, "not a number" is a problem too.
+            if bench.loudest <= loudest * 1.0001 { return nil }
+            return "\(bench.loudest) at \(bench.second) s, but at most \(loudest) was asked for"
         }
         for time in 0..<Self.attack {
             while next < wrong.count, wrong[next].time <= time {
-                loudest = max(loudest, Self.demanded(wrong[next].bytes, channels: talker.channels))
-                bench.deliver(wrong[next].bytes)
+                let packet = wrong[next]
+                loudest = max(loudest, Self.demanded(packet.bytes, of: talkers[packet.slot]!))
+                bench.deliver(packet.bytes, in: packet.slot, from: packet.source)
                 next += 1
             }
-            guard check(1) else { return }
+            if let problem = problem(after: 1) { return problem }
         }
-        guard check(1500) else { return }
+        if let problem = problem(after: 1500) { return problem }
         // After that the honest sound is back.
         for _ in 0..<6 {
-            guard check(250) else { return }
-            let peaks = bench.heard.values.map { $0.max()! }
-            let isRight = peaks.allSatisfy { abs($0 / Float(Self.level) - 1) < 0.05 }
-            if bench.state == .playing, isRight { return }
-            guard check(1000) else { return }
+            if let problem = problem(after: 250) { return problem }
+            let isRight = recorded.allSatisfy {
+                abs((bench.sound($0 % 8, slot: $0 / 8).max() ?? 0) / Float(Self.level) - 1) < 0.05
+            }
+            if arePlaying, isRight { return nil }
+            if let problem = problem(after: 1000) { return problem }
         }
-        Issue.record("The honest sound is not back after nine seconds: \(bench.status)")
+        return "The honest sound is not back after nine seconds: \(bench.status(0)), \(bench.status(1))"
     }
 
     /// The loudest sound a reader could find in this packet.
-    private static func demanded(_ bytes: [UInt8], channels: Int) -> Float {
-        guard let packet = bytes.withUnsafeBytes({ RTPPacket($0) }), packet.audio.count % (3 * channels) == 0
+    private static func demanded(_ bytes: [UInt8], of talker: TestTalker) -> Float {
+        let size = talker.bits / 8
+        guard let packet = bytes.withUnsafeBytes({ RTPPacket($0) }),
+              packet.audio.count % (size * talker.channels) == 0
         else { return 0 }
         var highest: UInt32 = 0
-        for i in stride(from: packet.audio.lowerBound, to: packet.audio.upperBound, by: 3) {
-            let word = UInt32(bytes[i]) << 24 | UInt32(bytes[i + 1]) << 16 | UInt32(bytes[i + 2]) << 8
+        for i in stride(from: packet.audio.lowerBound, to: packet.audio.upperBound, by: size) {
+            let low = size == 3 ? UInt32(bytes[i + 2]) << 8 : 0
+            let word = UInt32(bytes[i]) << 24 | UInt32(bytes[i + 1]) << 16 | low
             highest = max(highest, (Int32(bitPattern: word) >> 8).magnitude)
         }
         return Float(highest) / 8_388_608
     }
 
-    private static func falsePackets(
-        for talker: TestTalker, changesSound: Bool, using random: inout SeededRandom
-    ) -> [(time: Int, bytes: [UInt8])] {
-        var all: [(time: Int, bytes: [UInt8])] = []
-        func honest(_ talker: TestTalker, _ number: Int) -> [UInt8] {
-            talker.bytes(
-                Int64(number * talker.frames), talker.sequenceNumber &+ UInt16(truncatingIfNeeded: number))
-        }
-        for _ in 0..<[1, 3, 10, 50, 300, 1500].randomElement(using: &random)! {
-            let time = Int.random(in: 0..<attack, using: &random)
-            // Mostly what has its turn now, or a neighbour of that.
-            let off = Int.random(in: 0..<4, using: &random) == 0
-                ? Int.random(in: -40...40, using: &random) : Int.random(in: -1...2, using: &random)
-            var bytes = honest(talker, max(0, (before + time) * 48 / talker.frames - 1 + off))
-            if changesSound {
-                switch Int.random(in: 0..<4, using: &random) {
-                case 0:
-                    // As loud as possible.
-                    bytes.replaceSubrange(12..., with: [UInt8](repeating: 0x7F, count: bytes.count - 12))
-                case 1:
-                    for i in 12..<bytes.count { bytes[i] = UInt8.random(in: 0...255, using: &random) }
-                case 2:
-                    for _ in 0..<4 {
-                        let place = Int.random(in: 0..<bytes.count, using: &random)
-                        bytes[place] = UInt8.random(in: 0...255, using: &random)
-                    }
-                default:
-                    let length = Int.random(in: 0..<2000, using: &random)
-                    bytes = (0..<length).map { _ in UInt8.random(in: 0...255, using: &random) }
-                }
+    private static func changeSound(_ bytes: inout [UInt8], using random: inout SeededRandom) {
+        switch Int.random(in: 0..<4, using: &random) {
+        case 0:
+            // As loud as possible.
+            bytes.replaceSubrange(12..., with: [UInt8](repeating: 0x7F, count: bytes.count - 12))
+        case 1:
+            for i in 12..<bytes.count { bytes[i] = UInt8.random(in: 0...255, using: &random) }
+        case 2:
+            for _ in 0..<4 {
+                let place = Int.random(in: 0..<bytes.count, using: &random)
+                bytes[place] = UInt8.random(in: 0...255, using: &random)
             }
-            if bytes.count >= 12, !changesSound || Bool.random(using: &random) {
-                changeHeader(&bytes, of: talker, using: &random)
-            }
-            all.append((time, bytes))
+        default:
+            let length = Int.random(in: 0..<2000, using: &random)
+            bytes = (0..<length).map { _ in UInt8.random(in: 0...255, using: &random) }
         }
-        if Int.random(in: 0..<3, using: &random) == 0 {
-            // A second talker on the same address, all the time. Sometimes even with the same SSRC.
-            var other = talker
-            if Int.random(in: 0..<5, using: &random) > 0 { other.ssrc = 99 }
-            other.sequenceNumber = UInt16.random(in: 0...65_535, using: &random)
-            other.firstTimestamp = UInt32.random(in: 0...UInt32.max, using: &random)
-            other.sound = sine(from: 300, level: changesSound ? 0.9 : level)
-            for time in stride(from: 0, to: attack, by: max(1, talker.frames / 48)) {
-                all.append((time, honest(other, time * 48 / talker.frames)))
-            }
-        }
-        return all.enumerated().sorted { ($0.element.time, $0.offset) < ($1.element.time, $1.offset) }.map(\.element)
     }
 
     /// Distances at which something in the code changes, and one next to them.
@@ -197,7 +296,7 @@ import Testing
             }
         }
         let distance = distances.randomElement(using: &random)!
-        let frame = 3 * talker.channels
+        let frame = talker.bits / 8 * talker.channels
         switch Int.random(in: 0..<12, using: &random) {
         case 0: bytes[Int.random(in: 0..<12, using: &random)] = UInt8.random(in: 0...255, using: &random)
         case 1: bytes[Int.random(in: 0..<12, using: &random)] ^= 1 << UInt8.random(in: 0..<8, using: &random)

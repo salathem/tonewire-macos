@@ -89,7 +89,8 @@ import Testing
         let here = try #require(readAnnouncement(own().packet(deletion: false)))
         let gone = try #require(readAnnouncement(own().packet(deletion: true)))
         #expect(here.streams == [
-            .init(name: "In-ear café", group: "239.69.7.250", port: 5004, channels: 2, rate: 48_000, format: .l24),
+            .init(name: "In-ear café", group: "239.69.7.250", port: 5004, channels: 2, rate: 48_000, format: .l24,
+                  payloadType: OwnAnnouncement.payloadType),
         ])
         #expect(gone.isDeletion && gone.id == here.id && here.source == address("192.0.2.7"))
         // The same id always gives the same numbers, another id gives others.

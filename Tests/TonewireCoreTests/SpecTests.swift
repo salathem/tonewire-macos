@@ -146,7 +146,8 @@ import Testing
             "t=0 0", "m=audio 5004 RTP/AVP 98", "a=rtpmap:98 L24/48000/2", "a=ptime:1",
             "a=ts-refclk:localmac=00-00-5E-00-53-01", "a=mediaclk:sender", "a=recvonly", "",
         ].joined(separator: "\r\n")
-        #expect(readAnnouncement(Sample.sap(sdp))?.streams == [Sample.stream])
+        let stream = readAnnouncement(Sample.sap(sdp))?.streams.first
+        #expect(stream?.name == "Monitor mix" && stream?.group == "239.69.10.1" && stream?.payloadType == 98)
         #expect(own(MACAddress([0, 0, 0x5E, 0, 0x53, 1])).sdp == sdp)
     }
 
@@ -180,13 +181,16 @@ import Testing
     func rareAnnouncements() throws {
         let announcement = try #require(readAnnouncement(Sample.sap(Sample.sdp)))
         var list = AnnouncementList()
+        func entry(seenRecently: Bool) -> AnnouncementList.Entry {
+            .init(stream: Sample.stream, source: address("192.0.2.1"), seenRecently: seenRecently)
+        }
         for round in 0..<20 as Range<Int64> {
             let time = round * 300 * FrameTime.second
             list.take(announcement, at: time)
-            #expect(list.list(at: time + 59 * FrameTime.second) == [.init(stream: Sample.stream, seenRecently: true)])
+            #expect(list.list(at: time + 59 * FrameTime.second) == [entry(seenRecently: true)])
             for later in [60, 299] as [Int64] {
                 let entries = list.list(at: time + later * FrameTime.second)
-                #expect(entries == [.init(stream: Sample.stream, seenRecently: false)])
+                #expect(entries == [entry(seenRecently: false)])
             }
         }
     }

@@ -14,6 +14,9 @@ public enum StreamState: Equatable, Sendable {
     case otherChannels(Int)
     /// It sends this many frames per second, not 48 000.
     case otherRate(Int)
+    /// Its packets have this payload type, but another one was announced, and not everything is given
+    /// that would allow us to play it all the same.
+    case otherPayloadType(UInt8)
     /// Packets arrive in a format we cannot play.
     case unreadable
 }
@@ -26,11 +29,18 @@ public struct StreamStatus: Equatable, Sendable {
     public var late = 0
     /// Its timestamps do not match those of the other streams.
     public var hasOwnTime = false
+    /// It plays, but its packets have this payload type, and another one was announced. Tell the user
+    /// (SPEC section 2).
+    public var unannouncedPayloadType: UInt8?
 
-    public init(state: StreamState = .searching, lost: Int = 0, late: Int = 0, hasOwnTime: Bool = false) {
+    public init(
+        state: StreamState = .searching, lost: Int = 0, late: Int = 0, hasOwnTime: Bool = false,
+        unannouncedPayloadType: UInt8? = nil
+    ) {
         self.state = state
         self.lost = lost
         self.late = late
         self.hasOwnTime = hasOwnTime
+        self.unannouncedPayloadType = unannouncedPayloadType
     }
 }

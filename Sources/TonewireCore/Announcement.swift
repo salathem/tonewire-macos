@@ -14,6 +14,8 @@ public struct Announcement: Equatable, Sendable {
         public let rate: Int
         /// The first one of those it offers that has a name.
         public let format: SampleFormat
+        /// The one that belongs to `format`. Some talkers send another one.
+        public let payloadType: UInt8
         /// How many formats the description offers, also those without a name. Only with exactly one
         /// may a listener play packets of another payload type, after checking them (SPEC section 2).
         public let offeredFormats: Int
@@ -23,7 +25,7 @@ public struct Announcement: Equatable, Sendable {
 
         public init(
             name: String, group: String, port: UInt16, channels: Int, rate: Int, format: SampleFormat,
-            offeredFormats: Int = 1, clock: String? = nil
+            payloadType: UInt8, offeredFormats: Int = 1, clock: String? = nil
         ) {
             self.name = name
             self.group = group
@@ -31,6 +33,7 @@ public struct Announcement: Equatable, Sendable {
             self.channels = channels
             self.rate = rate
             self.format = format
+            self.payloadType = payloadType
             self.offeredFormats = offeredFormats
             self.clock = clock
         }
@@ -149,8 +152,10 @@ public struct Announcement: Equatable, Sendable {
               // Announcements live there, never audio. One driver names it as a placeholder
               // (SPEC section 4).
               IPv4.number(address) != SendTarget.announcementGroup,
-              let format = section.payloadTypes.lazy.compactMap({ section.formats[$0] }).first,
-              format.count >= 2, let rate = Int(format[1]), rate > 0
+              let word = section.payloadTypes.first(where: { section.formats[$0] != nil }),
+              // A packet has seven bits for it. No packet could ever match a larger number.
+              let payloadType = UInt8(word), payloadType < 128,
+              let format = section.formats[word], format.count >= 2, let rate = Int(format[1]), rate > 0
         else { return nil }
         let channels = format.count > 2 ? Int(format[2]) : 1
         guard let channels, (1...64).contains(channels) else { return nil }
@@ -161,6 +166,7 @@ public struct Announcement: Equatable, Sendable {
             channels: channels,
             rate: rate,
             format: SampleFormat(name: format[0]),
+            payloadType: payloadType,
             offeredFormats: Set(section.payloadTypes).count + section.contradictions,
             clock: section.clock ?? clock
         )

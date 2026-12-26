@@ -62,7 +62,8 @@ enum Sample {
 
     /// What a listener should find in `sdp`.
     static let stream = Announcement.Stream(
-        name: "Monitor mix", group: "239.69.10.1", port: 5004, channels: 2, rate: 48_000, format: .l24)
+        name: "Monitor mix", group: "239.69.10.1", port: 5004, channels: 2, rate: 48_000, format: .l24,
+        payloadType: 96)
 
     static func sap(
         _ sdp: String, first: UInt8 = 0x20, hash: UInt8 = 1, source: UInt8 = 1, type: String = "application/sdp\0"
