@@ -15,7 +15,7 @@ final class OutgoingStream: Sendable {
         /// It fades out.
         case ending
         case done
-        /// Somebody else is there. It never begins by itself after that.
+        /// Somebody else is there. From time to time it listens again.
         case taken
         /// Nothing may ever go there.
         case notAllowed
@@ -26,6 +26,9 @@ final class OutgoingStream: Sendable {
     let step: Atomic<Step>
     /// Who else is there, if it is `taken`.
     let takenBy = Atomic<UInt32>(0)
+    /// Since when that is known. It stays while it listens again, until something else is known.
+    let takenSince = Atomic(OutgoingStream.never)
+    static let never = Int64.max
     /// The last error, with the number of the system. 0: it works.
     let error = Atomic<Int32>(0)
     /// The same for its announcements.
@@ -77,8 +80,17 @@ final class OutgoingStream: Sendable {
 
     /// Only from `listening`: in the meantime somebody may have ended it.
     func finishListening(_ next: Step, takenBy source: UInt32 = 0) {
-        takenBy.store(source, ordering: .relaxed)
-        _ = step.compareExchange(expected: .listening, desired: next, ordering: .releasing)
+        if next == .taken {
+            takenBy.store(source, ordering: .relaxed)
+            takenSince.store(HostClock.now, ordering: .relaxed)
+        }
+        let works = step.compareExchange(expected: .listening, desired: next, ordering: .releasing).exchanged
+        if works, next != .taken { takenSince.store(Self.never, ordering: .relaxed) }
+    }
+
+    /// Only if it is `taken`: perhaps the other one has gone.
+    func listenAgain() {
+        _ = step.compareExchange(expected: .taken, desired: .listening, ordering: .releasing)
     }
 
     /// The real-time thread should send it, as soon as there is a socket.

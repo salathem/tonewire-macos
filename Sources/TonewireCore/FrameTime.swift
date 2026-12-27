@@ -14,6 +14,18 @@ public enum FrameTime {
     static func frames(in duration: Int64) -> Int64 {
         (duration * 3 + (duration < 0 ? -31_250 : 31_250)) / 62_500
     }
+
+    /// Which frame begins at this time of a network clock or has begun just before, and how many nanoseconds
+    /// ago. Frame 0 began at time 0, and like in a packet only the lower 32 bits count (`mediaclk:direct=0`).
+    ///
+    /// Every second begins with a frame. So the seconds and the rest can be converted separately, and no
+    /// number ever gets too large or loses anything.
+    static func frame(at time: Int64) -> (timestamp: UInt32, since: Double) {
+        let rest = (time % second + second) % second
+        let seconds = (time - rest) / second
+        let (frames, remainder) = (rest * 3).quotientAndRemainder(dividingBy: 62_500)
+        return (UInt32(truncatingIfNeeded: seconds &* Int64(rate) &+ frames), Double(remainder) / 3)
+    }
 }
 
 /// The smallest value of the last two seconds, to within a quarter of a second.

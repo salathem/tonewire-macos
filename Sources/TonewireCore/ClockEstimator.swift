@@ -13,7 +13,7 @@
 /// quarter of a second, or if the way suddenly becomes longer, the speed must not swing.
 public struct ClockEstimator {
     public struct Clock: Equatable, Sendable {
-        /// The frame with this timestamp ends at this time.
+        /// The frame with this timestamp begins at this time.
         public var timestamp: UInt32
         public var time: Int64
         /// How many nanoseconds one frame lasts.
@@ -27,12 +27,12 @@ public struct ClockEstimator {
             self.frameDuration = frameDuration
         }
 
-        /// When the frame with this timestamp ends. Only up to twelve hours away from `timestamp`.
+        /// When the frame with this timestamp begins. Only up to twelve hours away from `timestamp`.
         public func time(of other: UInt32) -> Double {
             Double(time) + Double(Int32(bitPattern: other &- timestamp)) * frameDuration
         }
 
-        /// Which frame ends at this time, rounded to whole frames.
+        /// Which frame begins at this time, rounded to whole frames.
         public func timestamp(at other: Double) -> UInt32 {
             timestamp &+ UInt32(bitPattern: Int32(((other - Double(time)) / frameDuration).rounded()))
         }

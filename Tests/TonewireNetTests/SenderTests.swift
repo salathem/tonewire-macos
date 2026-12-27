@@ -9,14 +9,14 @@ import TonewireTestSupport
 @testable import TonewireNet
 
 /// The largest step in a constant sound that fades in or out within 5 ms.
-private func fadingStep(_ level: Double) -> Int32 { Int32(level * 8_388_608 * 1.5 / 240 * 1.01) + 1 }
+func fadingStep(_ level: Double) -> Int32 { Int32(level * 8_388_608 * 1.5 / 240 * 1.01) + 1 }
 
-private func largestStep(_ samples: [Int32]) -> Int32 {
+func largestStep(_ samples: [Int32]) -> Int32 {
     zip(samples, samples.dropFirst()).reduce(0) { max($0, abs($1.0 - $1.1)) }
 }
 
 /// Every channel for itself.
-private func channel(_ number: Int, of channels: Int, _ samples: [Int32]) -> [Int32] {
+func channel(_ number: Int, of channels: Int, _ samples: [Int32]) -> [Int32] {
     stride(from: number, to: samples.count, by: channels).map { samples[$0] }
 }
 
@@ -204,6 +204,9 @@ extension LoopbackTests {
         @Test("What is usual, and what we cannot send") func usualValues() {
             let usual = Transmission.Setup(interface: "en99")
             #expect(usual.listenFor >= 10 * FrameTime.second && usual.announcementPort == 9875 && usual.dscp == 34)
+            #expect(usual.listenFor == 12 * FrameTime.second && usual.listenAgainAfter == 30 * FrameTime.second)
+            #expect(usual.namesClockAfter == 2 * FrameTime.second && usual.clock == nil)
+            #expect(usual.namesLostClockFor == 10 * FrameTime.second)
             #expect(usual.look("en99") == nil && usual.showsHardwareAddress)
             // Seconds since 1900: this is somewhere between 2026 and 2090.
             #expect((3_976_000_000...6_000_000_000).contains(usual.secondsSince1900()))
@@ -248,7 +251,8 @@ extension LoopbackTests {
             #expect(speaker.state(5) == .taken(by: address("192.0.2.1")) && here.count == 0)
             #expect(speaker.state(3) == .taken(by: Loopback.address))
             #expect(there.all.allSatisfy { $0.packet?.ssrc == 5 })
-            // The other one stops. Nothing happens by itself, only after another attempt.
+            // The other one stops. By itself it only listens again after half a minute, but who begins anew
+            // does not have to wait for that.
             talkers.stop()
             await pause(1.5)
             #expect(speaker.state(3) == .taken(by: Loopback.address))

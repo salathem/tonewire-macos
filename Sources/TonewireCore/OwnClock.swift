@@ -33,14 +33,26 @@ public struct MACAddress: Hashable, Sendable {
     public init?(_ bytes: some Collection<UInt8>) {
         guard bytes.count == 6, let first = bytes.first, first & 1 == 0, bytes.contains(where: { $0 != 0 })
         else { return nil }
-        text = bytes.map { ($0 < 16 ? "0" : "") + String($0, radix: 16, uppercase: true) }.joined(separator: "-")
+        text = hardwareText(bytes)
     }
+}
+
+/// For example `00-00-5E`.
+private func hardwareText(_ bytes: some Collection<UInt8>) -> String {
+    bytes.map { ($0 < 16 ? "0" : "") + String($0, radix: 16, uppercase: true) }.joined(separator: "-")
 }
 
 /// A network clock with its domain, for example `ptp=IEEE1588-2008:00-00-5E-00-53-01-00-00:0`.
 public struct PTPClock: Hashable, Sendable {
     /// Exactly as it was announced, so that everybody who follows this clock writes the same.
     public let name: String
+
+    /// The one that a `PTPListener` follows. `nil`: there are only 128 domains.
+    init?(identity: UInt64, domain: UInt8) {
+        guard domain < 128 else { return nil }
+        let bytes = stride(from: 56, through: 0, by: -8).map { UInt8(truncatingIfNeeded: identity >> UInt64($0)) }
+        name = "ptp=IEEE1588-2008:\(hardwareText(bytes)):\(domain)"
+    }
 
     /// From what the talker we follow says about itself (`Announcement.Stream.clock`).
     ///

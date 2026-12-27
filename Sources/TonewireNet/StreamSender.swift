@@ -43,8 +43,10 @@ public struct OwnStream: Hashable, Sendable {
 
 /// Sends up to eight streams on one network interface, and announces them.
 ///
-/// Every stream is class F: it follows the clock of this computer (SPEC section 1). An app must tell the user
-/// that. It never sends a network clock, and it never names one.
+/// With a `NetworkClock` every stream is class S as long as there is one: its timestamps are those of the
+/// network clock, and the announcement names it. Otherwise it is class F and follows the clock of this
+/// computer (SPEC section 1). An app must tell the user which one it is, see `SendingStatus.pace`. It changes
+/// by itself, and that never clicks. It never sends a network clock.
 ///
 /// Before the first packet it listens for twelve seconds, whether somebody else sends or announces at this
 /// address (SPEC section 3).
@@ -70,9 +72,13 @@ public final class StreamSender: Sendable {
     ///     use other numbers (SPEC section 3).
     ///   - showsHardwareAddress: The announcement names the hardware address of the interface as our clock, as
     ///     IPMX requires. With `false` it only says that we have a clock of our own (SPEC section 4).
-    public convenience init(interface: String, dscp: UInt8 = 34, showsHardwareAddress: Bool = true) {
+    ///   - clock: Follows this one whenever there is one. Start it yourself, before or after this. Several
+    ///     senders may share it. `nil`: always our own clock.
+    public convenience init(
+        interface: String, dscp: UInt8 = 34, showsHardwareAddress: Bool = true, clock: NetworkClock? = nil
+    ) {
         self.init(Transmission.Setup(
-            interface: interface, dscp: dscp, showsHardwareAddress: showsHardwareAddress))
+            interface: interface, dscp: dscp, showsHardwareAddress: showsHardwareAddress, clock: clock))
     }
 
     init(_ setup: Transmission.Setup) { self.setup = setup }
@@ -80,8 +86,8 @@ public final class StreamSender: Sendable {
     deinit { stop() }
 
     /// Returns at once. First it listens, and if nobody else is at this address, it sends. If something does
-    /// not work, the status says so, and it keeps trying by itself. Only if somebody else is there, it stays
-    /// silent until `begin` is called again.
+    /// not work, the status says so, and it keeps trying by itself. Also if somebody else is there: every
+    /// thirty seconds it listens again, and as soon as nobody is there any more, it begins.
     ///
     /// The same `id` again, for example with another address: the one before fades out and ends.
     ///
@@ -119,12 +125,23 @@ public enum SendingState: Equatable, Sendable {
     /// Whether somebody else is at this address. That takes twelve seconds.
     case listening
     case sending
-    /// Somebody else sends or announces there, and this is their address. It does not begin.
+    /// Somebody else sends or announces there, and this is their address. It only begins when they have gone.
     case taken(by: UInt32)
     /// Nothing may ever go there: it is no address for audio, or it is reserved (`SendTarget`).
     case targetNotAllowed
     /// Nothing goes out for now. As soon as it is possible, it goes on by itself.
     case problem(NetworkProblem)
+}
+
+/// Which clock sets the pace. As long as nothing is being sent, that is `own`.
+public enum SendingPace: Equatable, Sendable {
+    /// Class F: the clock of this computer.
+    case own
+    /// Class S: this network clock.
+    case network(PTPClock)
+    /// This one has stopped. It goes on at its last speed until there is one again. Others are told only
+    /// after ten seconds, because it is often back at once.
+    case networkLost(PTPClock)
 }
 
 /// What a `StreamSender` can say about a stream.
@@ -138,14 +155,17 @@ public struct SendingStatus: Equatable, Sendable {
     public var announcement: OwnAnnouncement?
     /// Why others cannot find it, although it is being sent. `nil`: from our side everything is fine.
     public var announcementProblem: NetworkProblem?
+    /// Which clock it follows.
+    public var pace: SendingPace
 
     public init(
         state: SendingState, lateness: Int64 = 0, announcement: OwnAnnouncement? = nil,
-        announcementProblem: NetworkProblem? = nil
+        announcementProblem: NetworkProblem? = nil, pace: SendingPace = .own
     ) {
         self.state = state
         self.lateness = lateness
         self.announcement = announcement
         self.announcementProblem = announcementProblem
+        self.pace = pace
     }
 }

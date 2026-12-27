@@ -19,8 +19,17 @@ final class Transmission: Sendable {
         var interface: String
         var dscp: UInt8 = 34
         var showsHardwareAddress = true
+        /// `nil`: we always set the pace ourselves.
+        var clock: NetworkClock?
         /// At least ten seconds (SPEC section 3).
         var listenFor = 12 * FrameTime.second
+        /// If somebody else was there, it listens again after this time.
+        var listenAgainAfter = 30 * FrameTime.second
+        /// It must have followed a network clock for so long before it says so. If it still names another
+        /// one, it says so at once.
+        var namesClockAfter = 2 * FrameTime.second
+        /// If the clock stops, it is often back at once. Until then every change would only disturb others.
+        var namesLostClockFor = 10 * FrameTime.second
         var announcementPort = SendTarget.announcementPort
         var look: @Sendable (_ interface: String) -> SendPlace? = SendPlace.now
         var isWiFi: @Sendable (_ interface: String) -> Bool = SendPlace.isWiFi
@@ -69,6 +78,9 @@ final class Transmission: Sendable {
     private let waker = Waker()
     /// Wakes the real-time thread, if it has nothing to send.
     private let alarm = Waker()
+    /// Which clock sets the pace, as a number of `NetworkClock.name(_:)`. 0: we do. Below zero: that one did,
+    /// and it goes on at its last speed.
+    private let pace = Atomic(0)
     private let firstTimestamp = UInt32.random(in: 0 ... .max)
 
     init(_ setup: Setup) { self.setup = setup }
@@ -142,6 +154,16 @@ final class Transmission: Sendable {
         // It runs on while nothing goes out. So the timestamps fit the pause, and the SSRC may stay.
         var clock = SendClock(time: HostClock.now, timestamp: firstTimestamp)
         var isRunning = false
+        func goOn() {
+            let reading = setup.clock?.reading(at: HostClock.now)
+            clock.advance(following: reading?.clock, isFresh: reading?.isFresh == true)
+            switch clock.source {
+            case .own: pace.store(0, ordering: .relaxed)
+            // As long as it still has to jump, it does not follow yet.
+            case .stream: if !clock.wantsToJump { pace.store(reading?.name ?? 0, ordering: .relaxed) }
+            case .streamLost: pace.store(-abs(pace.load(ordering: .relaxed)), ordering: .relaxed)
+            }
+        }
         while !isClosing.load(ordering: .relaxed) {
             let new = version.load(ordering: .acquiring)
             // What it lets go of here, the other thread still holds until it sees `versionTaken`. So this thread
@@ -152,36 +174,47 @@ final class Transmission: Sendable {
             }
             guard here.indices.contains(where: { here[$0].stream?.isActive == true }) else {
                 isRunning = false
+                pace.store(0, ordering: .relaxed)
                 alarm.wait(atMost: 100)
                 continue
             }
             if !isRunning {
-                // Nothing is late after a pause. It goes on from now.
+                // Nothing is late after a pause. It goes on from now, and asks the other clock at least once:
+                // what it knew before the pause is worth nothing any more. Nobody hears anything yet, so it
+                // can jump at once.
                 isRunning = true
                 let now = HostClock.now
                 _ = clock.catchUp(to: now)
-                while clock.time < Double(now) { clock.advance(following: nil, isFresh: false) }
+                repeat { goOn() } while clock.time < Double(now)
+                clock.jump()
             }
             let due = Int64(clock.time)
             mach_wait_until(HostClock.ticks(at: due))
             // If the computer was stuck for long, what is missing is left out. It must show all the same.
             let isStuck = clock.catchUp(to: HostClock.now) > 0
+            // Only the timestamps jump, not the sound. But whoever listens starts anew there, so it must be
+            // silent.
+            let isJumping = clock.wantsToJump
+            var isSilent = true
             for slot in here.indices {
                 guard let stream = here[slot].stream, let socket = here[slot].socket, stream.isActive
                 else { continue }
                 if isStuck {
                     stream.rest()
                 } else if stream.step.load(ordering: .relaxed) == .sending || !stream.isSilent {
-                    let isOpen = stream.step.load(ordering: .relaxed) == .sending
+                    let isOpen = stream.step.load(ordering: .relaxed) == .sending && !isJumping
                     stream.deliver(timestamp: clock.timestamp, due: due, isOpen: isOpen, over: socket)
                 } else {
                     stream.step.store(.done, ordering: .relaxed)
                     waker.wake()
                     continue
                 }
+                if !stream.isSilent { isSilent = false }
                 stream.lateness.max(HostClock.now - due, ordering: .relaxed)
             }
-            if !isStuck { clock.advance(following: nil, isFresh: false) }
+            if isStuck { continue }
+            if isJumping, isSilent { clock.jump() }
+            goOn()
         }
     }
 
@@ -228,6 +261,12 @@ final class Transmission: Sendable {
         var earSince: Int64 = 0
         var nextEar: Int64 = 0
         var others = AnnouncementList()
+        /// The network clock that our announcements name.
+        var clock: PTPClock?
+        /// The one that is followed now, as in `pace`, and since when.
+        var pace = 0
+        var paceSince: Int64 = 0
+        var followedLast: Int64 = 0
         /// Our own announcements go out here.
         var outlet: SendSocket?
     }
@@ -249,6 +288,7 @@ final class Transmission: Sendable {
             openEars(&desk, at: now)
             listen(&desk, packet, details)
             openSockets(&desk, at: now)
+            chooseClockName(&desk, at: now)
             announce(&desk, at: now)
             removeFinished(&desk)
             if isStopping.load(ordering: .relaxed), streams.withLock(\.isEmpty) { break }
@@ -318,6 +358,8 @@ final class Transmission: Sendable {
         for i in desk.lines.indices {
             (desk.lines[i].ear, desk.lines[i].socket) = (nil, nil)
             (desk.lines[i].nextAttempt, desk.lines[i].nextAnnouncement) = (0, 0)
+            // Perhaps this is another network. There nobody knows whether it is still taken.
+            desk.lines[i].stream.listenAgain()
         }
         close(old, thenOpen: desk.lines)
         desk.ear?.close()
@@ -358,6 +400,10 @@ final class Transmission: Sendable {
         }
         for i in desk.lines.indices {
             let stream = desk.lines[i].stream
+            // Perhaps nobody sits in front of it. So when the other one has gone, it begins by itself, but as
+            // always only after listening.
+            let takenFor = now - stream.takenSince.load(ordering: .relaxed)
+            if takenFor >= setup.listenAgainAfter { stream.listenAgain() }
             guard desk.lines[i].isStep(.listening), let target = stream.stream.target else {
                 desk.lines[i].ear?.close()
                 desk.lines[i].ear = nil
@@ -518,12 +564,30 @@ final class Transmission: Sendable {
         if hasNew || !old.isEmpty { publish(desk.lines) }
     }
 
+    /// Others must only read the name of a clock that we follow (SPEC section 4), and a change should be
+    /// worth it.
+    private func chooseClockName(_ desk: inout Desk, at now: Int64) {
+        let pace = pace.load(ordering: .relaxed)
+        if pace != desk.pace { (desk.pace, desk.paceSince) = (pace, now) }
+        var clock = desk.clock
+        if pace > 0 {
+            desk.followedLast = now
+            let isSteady = now - desk.paceSince >= setup.namesClockAfter
+            if isSteady || clock != nil { clock = setup.clock?.name(pace) }
+        } else if now - desk.followedLast >= setup.namesLostClockFor {
+            clock = nil
+        }
+        guard clock != desk.clock else { return }
+        desk.clock = clock
+        for i in desk.lines.indices { desk.lines[i].nextAnnouncement = now }
+    }
+
     private func announce(_ desk: inout Desk, at now: Int64) {
         guard let place = desk.place, let address = desk.address else { return }
         for i in desk.lines.indices {
             let line = desk.lines[i]
             guard line.isStep(.sending), line.socket != nil, now >= line.nextAnnouncement,
-                  let new = announcement(for: line, from: address, place.hardwareAddress)
+                  let new = announcement(for: line, from: address, place.hardwareAddress, desk.clock)
             else { continue }
             desk.lines[i].announcement = new
             line.stream.announcement.withLock { $0 = new }
@@ -540,15 +604,16 @@ final class Transmission: Sendable {
 
     /// The same as the last time, or one with a higher version if anything in it has changed.
     private func announcement(
-        for line: Line, from address: UInt32, _ hardwareAddress: MACAddress?
+        for line: Line, from address: UInt32, _ hardwareAddress: MACAddress?, _ networkClock: PTPClock?
     ) -> OwnAnnouncement? {
         let stream = line.stream.stream
         guard let target = stream.target else { return nil }
+        let clock = networkClock.map(OwnClock.following)
+            ?? .free(port: setup.showsHardwareAddress ? hardwareAddress : nil)
         func new(_ version: UInt64) -> OwnAnnouncement? {
             OwnAnnouncement(
                 id: stream.id, name: stream.name, target: target, source: address, format: stream.format,
-                channels: stream.channels, clock: .free(port: setup.showsHardwareAddress ? hardwareAddress : nil),
-                version: version)
+                channels: stream.channels, clock: clock, version: version)
         }
         if let last = line.announcement, new(last.version) == last { return last }
         return new(Self.versions.withLock { versions in
@@ -609,13 +674,24 @@ final class Transmission: Sendable {
         return SendingStatus(
             state: state(of: stream), lateness: stream.lateness.exchange(0, ordering: .relaxed),
             announcement: stream.announcement.withLock(\.self),
-            announcementProblem: Self.isFailure(error) ? NetworkProblem(sending: error) : nil)
+            announcementProblem: Self.isFailure(error) ? NetworkProblem(sending: error) : nil,
+            pace: stream.isActive ? sendingPace : .own)
+    }
+
+    private var sendingPace: SendingPace {
+        let pace = pace.load(ordering: .relaxed)
+        guard pace != 0, let clock = setup.clock?.name(abs(pace)) else { return .own }
+        return pace > 0 ? .network(clock) : .networkLost(clock)
     }
 
     private func state(of stream: OutgoingStream) -> SendingState {
         let step = stream.step.load(ordering: .acquiring)
         if step == .notAllowed { return .targetNotAllowed }
-        if step == .taken { return .taken(by: stream.takenBy.load(ordering: .relaxed)) }
+        // As long as it only listens whether that is still so, nothing has changed.
+        let wasTaken = stream.takenSince.load(ordering: .relaxed) != OutgoingStream.never
+        if step == .taken || step == .listening && wasTaken {
+            return .taken(by: stream.takenBy.load(ordering: .relaxed))
+        }
         if let problem = problem.withLock(\.self) { return .problem(problem) }
         let error = stream.error.load(ordering: .relaxed)
         if Self.isFailure(error) { return .problem(NetworkProblem(sending: error)) }

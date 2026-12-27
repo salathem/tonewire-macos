@@ -2,7 +2,7 @@
 
 **The first six parts. There is no app here yet, and nothing you can install.**
 
-This Swift package reads and writes what Tonewire sends over the network, and turns the packets of several streams back into sound. The rules are in the Tonewire specification, draft 0.1. "Section" in the code means a section of that text.
+This Swift package reads and writes what Tonewire sends over the network, and turns the packets of several streams back into sound. The rules are in the Tonewire specification, draft 0.2. "Section" in the code means a section of that text.
 
 - `TonewireCore` only calculates: no sockets, no sound card, no window, no Apple frameworks.
 - `TonewireNet` finds streams on the network, receives them and sends your own. It does not play anything by itself.
@@ -39,6 +39,14 @@ This Swift package reads and writes what Tonewire sends over the network, and tu
 | `SendClock` | Decides when our own packets go out |
 | `FrameTime`, `IPv4` | Small helpers for time and addresses |
 
+**Following a network clock**
+
+| File in `Sources/TonewireCore` | What it does |
+|---|---|
+| `PTPMessage` | Checks and reads the messages of a network clock (PTPv2) |
+| `PTPListener` | Finds the clock that the network follows if there are several, and reads it |
+| `SyncEstimator` | Calculates from a few messages per second which frame has its turn, and how fast the clock runs |
+
 Real-time threads run the receiving part and `SendClock`. So these take no locks, wait for nothing and allocate no memory while they run; tests count the allocations. That needs optimized code, so the package is always optimized, also in debug builds.
 
 ## TonewireNet
@@ -50,8 +58,10 @@ Real-time threads run the receiving part and `SendClock`. So these take no locks
 | `BlockSink` | What takes the sound, one millisecond after the other. `NetworkToCard` is one, or you write your own |
 | `StreamSender` | Sends up to eight streams on one network interface, announces them, and says how each of them is doing |
 | `BlockSource` | What gives the sound for a stream, one millisecond after the other. `CardToNetwork` has them, or you write your own |
+| `NetworkClock` | Follows the clock that a network shares, for a `StreamSender`. It only listens |
 | `NetworkProblem` | What stands in the way on this computer, as a value with the number of the system |
 | `NetworkPlace` | An interface and our address there |
+| `ClockBoard` | How a real-time thread reads the network clock without waiting |
 | `HostClock` | The clock of this computer, the same one that Core Audio uses |
 | `Reception` | The two threads behind `StreamReceiver` |
 | `GroupSocket` | A socket that hears one group, shares its port and takes nothing away from other programs |
@@ -75,13 +85,17 @@ Real-time threads run the receiving part and `SendClock`. So these take no locks
 let console = IPv4.number("239.100.0.0")!...IPv4.number("239.100.255.255")!
 let stream = OwnStream(
     id: 4711, name: "Monitor mix", group: "239.69.10.1", reserved: console, format: .l24, channels: 2)
-let sender = StreamSender(interface: "en7")
+let clock = NetworkClock(interface: "en7")
+clock.start()
+let sender = StreamSender(interface: "en7", clock: clock)
 if let stream { sender.begin(stream, from: source) }
 ```
 
-- **Tell the user that this is class F:** every stream follows the clock of this computer, not a network clock (section 1). AES67 devices may reject it, or drift against it. The announcement never names a network clock, and nothing ever sends one.
+- **Tell the user which class it is** (section 1). `SendingStatus.pace` says it. With a `NetworkClock`, every stream is class S as long as there is one: the timestamps are those of the network clock (`mediaclk:direct=0`), and the announcement names it after two seconds. Without one, it is class F and follows the clock of this computer. AES67 devices may reject that, or drift against it.
+- It changes from one to the other by itself. If the timestamps have to jump, it fades out before and in after. If the clock stops, it goes on at the last speed, and the announcement names the clock for ten more seconds, because it is often back at once.
+- **Nothing in here ever sends a network clock, or asks one anything.** So it cannot become the leader by surprise (section 7).
 - **`reserved` has no default, so you must think about it.** Two talkers on one group destroy each other's sound. Listening first finds a device that is switched on, but not one that is switched on later. So nothing ever goes to the reserved groups, and that is checked again before every single packet.
-- It listens for twelve seconds before the first packet. If somebody else sends or announces there, it does not begin, and says who it is. If it cannot listen, it does not begin either.
+- It listens for twelve seconds before the first packet. If somebody else sends or announces there, it does not begin, and says who it is. Every thirty seconds it listens again, and as soon as nobody is there any more, it begins. If it cannot listen, it does not begin either.
 - If the cable was out and our own address is still the same, it goes on at once. With another address it listens first, because that is another network.
 - **Never over Wi-Fi** (section 3). It asks the system what kind of interface it is, also while it sends.
 - Packets stay in the local network (`timeToLive` 1) and are marked with DSCP 34. Both can be changed for networks that need something else (section 3).
@@ -182,7 +196,9 @@ A stream in the wrong format is noise at full level. So the format must be named
 - If a card that records loses a single block of less than 1 ms, for example 64 frames at 96 kHz, nobody notices, and there may be a click. A lower limit could mistake an inexact time of the card for a gap. Only real cards can show how exact they are.
 - A card that asks for its sound more than half a second before it plays it stays silent. If the clocks are more than 300 millionths apart, there is a short pause every few seconds, without a click.
 - `TonewireNet` does not read the clock of a talker yet, although `ClockEstimator` could. `NetworkToCard` follows the streams while it plays them, but nothing that we send follows one. That must never happen by surprise, and how to recognise a safe one is still open (section 7).
-- Sending is class F only. It cannot follow a network clock or the clock of another stream (class S), and it sends no RTCP sender reports, although section 6 recommends them for class F.
+- It sends no RTCP sender reports, although section 6 recommends them for class F.
+- **Nobody has tried `NetworkClock` with a real clock.** Because it asks nothing, it does not know how long the messages are on their way, so its time is late by that much. In a wired network that should be well below 0.1 ms. For messages that are up to 0.3 ms late, and all delays equally likely, ten seconds are not always enough to know the speed to 5 millionths. After a minute it is always better than 1.
+- macOS lets a program open the ports 319 and 320 only for all addresses together. What goes to the group reaches everybody, but a packet for this computer alone goes to whoever opened the port first. If that was a `NetworkClock`, another program on the same computer that uses these ports for messages to itself does not get them. A program that does not share the ports cannot start as long as a `NetworkClock` runs.
 - It sends 48 kHz in packets of 1 ms, nothing else. L16 is only rounded, without dither.
 - While it sends, it does not check again whether somebody else has begun at the same address.
 - It takes the same address of our own as proof that it is still the same network. If another network happens to give this computer the same address, it goes on there without listening first.
@@ -201,11 +217,15 @@ Needs macOS 26 and Swift 6.2 or newer.
 swift test
 ```
 
-The tests of `TonewireNet` take about five minutes. They stay in this computer, make no sound and use random ports, so they can run while other audio programs do. If the interface were not the loopback, they would end before any socket for sending is open. `swift test --filter TonewireCoreTests` leaves them out.
+The tests of `TonewireNet` take about seven minutes. They stay in this computer, make no sound and use random ports, so they can run while other audio programs do. Only one of them opens the real ports of a network clock for a moment, on the loopback interface, and sends nothing. If the interface were not the loopback, they would end before any socket for sending is open. `swift test --filter TonewireCoreTests` leaves them out.
 
 The tests of `TonewireAudio` take about half a minute, nearly all of them in artificial time. They open no sound card. `TONEWIRE_HOURS=8 swift test --filter manyHours` lets two clocks drift apart for eight hours, in a few minutes.
 
 The random tests always use the same numbers. `TONEWIRE_ROUNDS=3000 swift test --filter falsePackets` tries more of them. If a round fails, `TONEWIRE_ROUND=17 swift test --filter replay` plays it again and prints the few packets that matter.
+
+## Working on it
+
+See [CONTRIBUTING.md](CONTRIBUTING.md). The rules and what real devices do are in the [Tonewire project](https://github.com/salathem/tonewire).
 
 ## License
 

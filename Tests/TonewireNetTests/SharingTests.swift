@@ -257,6 +257,38 @@ extension LoopbackTests {
             #expect(await until(8) { listener.isPlaying() })
         }
 
+        /// A `NetworkClock` has to open its ports for all addresses. Others still get everything that goes to
+        /// a group. What goes to this computer alone, the system gives to whoever was there first.
+        @Test("Section 7: a network clock next to other programs") func aNetworkClockNextToOthers() async throws {
+            let clocks = LoopbackClocks([LoopbackClocks.Device(1, ahead: 0)])
+            let clock = clocks.follower()
+            defer { clocks.stop(); clock.stop() }
+            for port in clocks.ports {
+                let first = try #require(Neighbour(port: port, groups: [others, LoopbackClocks.group]))
+                var later: Neighbour?
+                defer { first.stop(); later?.stop() }
+                let targets = [others, LoopbackClocks.group].map(number)
+                let result = await missing(at: [first], port, sentTo: targets + [Loopback.address]) {
+                    await pause(0.2)
+                    clock.start()
+                    #expect(await until { clock.status == .following(clocks.name(0)) })
+                    await pause(0.3)
+                }
+                #expect(result.sent > 1000 && result.missing == 0, "\(result)")
+                let last = try #require(Neighbour(port: port, groups: [others, LoopbackClocks.group]))
+                later = last
+                let after = await missing(at: [first, last], port, sentTo: targets, from: 1_000_000) {
+                    await pause(0.3)
+                }
+                #expect(after.sent > 200 && after.missing == 0, "\(after)")
+                // All that rubbish on its ports does not disturb it.
+                #expect(clock.status == .following(clocks.name(0)))
+                // On the next port the other one must be there first again.
+                clock.stop()
+                await pause(0.5)
+            }
+        }
+
         // MARK: Case 11
 
         /// Another stream on the same port, louder, for a group that another program in this computer has

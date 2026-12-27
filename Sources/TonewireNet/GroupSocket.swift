@@ -34,7 +34,8 @@ struct GroupSocket: Sendable {
     /// As in a packet, that is in the byte order of the network.
     private let group: in_addr
 
-    /// `group` as a number: 239.0.0.1 is 0xEF000001. Only tests give another `localAddress`.
+    /// `group` as a number: 239.0.0.1 is 0xEF000001. Only a `NetworkClock` and tests give another
+    /// `localAddress`.
     init(group: UInt32, port: UInt16, localAddress: UInt32? = nil) throws(Failure) {
         self.init(wrapping: socket(AF_INET, SOCK_DGRAM, 0), group: group)
         guard descriptor >= 0 else { throw Failure(number: errno) }

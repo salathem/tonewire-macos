@@ -30,6 +30,8 @@ import TonewireCore
         let options = /\bIP_MULTICAST_(IF|TTL|LOOP)\b|\bSO_BROADCAST\b/
         let sources = try code(in: Self.tests.appending(path: "../../Sources/TonewireNet").standardizedFileURL)
         #expect(sources.count >= 15)
+        // The clock of a network least of all: whoever sends there could become its leader.
+        #expect(sources["NetworkClock"] != nil && sources["ClockBoard"] != nil)
         for (name, code) in sources {
             let canSend = name == "SendSocket"
             #expect((code.firstMatch(of: sending) != nil) == canSend, "\(name)")

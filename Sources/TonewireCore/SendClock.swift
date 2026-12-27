@@ -2,13 +2,15 @@
 // Copyright 2026 The Tonewire authors
 
 /// When our own packets go out, and which timestamp they carry. All streams we send share one.
+///
+/// It can follow another clock: the one of a stream, or one that the whole network shares.
 public struct SendClock: Sendable {
     public enum Source: Equatable, Sendable {
         /// We set the pace ourselves.
         case own
-        /// It follows a stream.
+        /// It follows another clock.
         case stream
-        /// The stream has stopped. It goes on at its last speed.
+        /// The other clock has stopped. It goes on at its last speed.
         case streamLost
     }
 
