@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<!-- Copyright 2026 The Tonewire authors -->
+<!-- Starts the app at login, if the user wants it. The app itself hands it to macOS (SMAppService). -->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>org.tonewire.mac.agent</string>
+	<key>BundleProgram</key>
+	<string>Contents/MacOS/Tonewire</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>Tonewire</string>
+		<string>--agent</string>
+	</array>
+	<key>AssociatedBundleIdentifiers</key>
+	<string>org.tonewire.mac</string>
+	<key>LimitLoadToSessionType</key>
+	<string>Aqua</string>
+	<key>ProcessType</key>
+	<string>Interactive</string>
+	<key>RunAtLoad</key>
+	<true/>
+	<!-- Again after a crash, but not if somebody has quit it. -->
+	<key>KeepAlive</key>
+	<dict>
+		<key>SuccessfulExit</key>
+		<false/>
+	</dict>
+</dict>
+</plist>

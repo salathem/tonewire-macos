@@ -1,0 +1,5 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/* Copyright 2026 The Tonewire authors */
+
+"NSMicrophoneUsageDescription" = "Tonewire only takes the sound of its own sound card. macOS calls that a microphone.";
+"NSLocalNetworkUsageDescription" = "Tonewire sends the sound of this Mac to other devices in the network.";

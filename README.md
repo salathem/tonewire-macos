@@ -1,6 +1,26 @@
 # Tonewire for macOS
 
-**The first six parts. There is no app here yet, and nothing you can install.**
+A sound card for the Mac that sends its sound over the network cable, for example to a mixing console. Set it up once, choose the card as the output for your sound, and it runs by itself.
+
+**Early version. It has never run with a real console, and only on one Mac.** So far it only sends, with 2, 4 or 8 channels. There is no download yet: build it yourself, or wait.
+
+| Folder | What it is |
+|---|---|
+| `App` | The app: one page to set it up, and one light that says whether the sound goes out |
+| `Driver` | The sound card, an AudioServerPlugIn in C, 1 to 64 channels at 48 kHz |
+| `Sources/TonewireEngine` | Brings the sound of the card into the network, and tries again for ever if something is missing |
+| `Sources/TonewireCore`, `TonewireNet`, `TonewireAudio` | The library below. It works without the app and the driver |
+
+```
+App/build.sh out        # puts Tonewire.app there
+Driver/build.sh out     # puts Tonewire.driver there. Installing it needs a password, see Driver/package
+App/test.sh             # the app and the driver together, in a stand-in for the audio system of macOS
+Driver/test.sh          # the driver alone
+```
+
+**While it runs,** macOS shows the dot for the microphone, because it calls every sound from a sound card that. And it listens on the ports 319 and 320 for the clock of the network. Other programs that need these ports for this Mac alone, perhaps AirPlay, may not get their messages. Nobody has tried that.
+
+## The library
 
 This Swift package reads and writes what Tonewire sends over the network, and turns the packets of several streams back into sound. The rules are in the Tonewire specification, draft 0.2. "Section" in the code means a section of that text.
 

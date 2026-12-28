@@ -1,0 +1,164 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 The Tonewire authors
+
+import TonewireAudio
+import TonewireCore
+import TonewireNet
+
+/// Everything that somebody decides, once. Nothing else can be set.
+///
+/// Channel 1 of the card is always channel 1 of the first stream, and so on. Every eight channels are a
+/// stream of their own, because no receiver has to understand more than that.
+public struct Setup: Equatable, Sendable {
+    /// What is wrong with it.
+    public enum Problem: Equatable, Sendable {
+        /// Empty, or longer than the sound card allows.
+        case name
+        case channels
+        /// Nobody has chosen one.
+        case interface
+        /// One of the streams would go where audio never goes.
+        case address
+        case port
+    }
+
+    public static let sizes = [2, 4, 8, 16, 32, 64]
+    /// What the app offers. Nobody has tried more than one stream with real devices yet.
+    public static let offeredSizes = [2, 4, 8]
+    public static let channelsPerStream = NetworkChannel.channelsPerSlot
+    public static let usualPort: UInt16 = 5004
+    /// In UTF-16 units, as the driver counts them.
+    static let nameLimit = 64
+
+    /// Rolled once. Others recognise the streams by it after a restart.
+    public let id: UInt64
+    /// Of the card, and of the stream.
+    public var name: String
+    public var channels: Int
+    /// The name that the system uses, for example `en7`.
+    public var interface: String
+    /// The name that a person knows. As long as the interface is gone, nobody else can tell it.
+    public var interfaceTitle: String
+    /// Where the first stream goes. The next one goes to the next address, and so on.
+    public var firstGroup: UInt32
+    public var port: UInt16
+
+    public init(
+        id: UInt64, name: String, channels: Int, interface: String, interfaceTitle: String = "",
+        firstGroup: UInt32,
+        port: UInt16 = usualPort
+    ) {
+        self.id = id
+        self.name = name
+        self.channels = channels
+        self.interface = interface
+        self.interfaceTitle = interfaceTitle
+        self.firstGroup = firstGroup
+        self.port = port
+    }
+
+    /// `nil`: it can be used.
+    public var problem: Problem? {
+        let isPlain = !name.unicodeScalars.contains { $0.properties.generalCategory == .control }
+        if !isPlain || name.allSatisfy(\.isWhitespace) || name.utf16.count > Self.nameLimit { return .name }
+        if !Self.sizes.contains(channels) { return .channels }
+        if interface.isEmpty { return .interface }
+        if !groups.allSatisfy(Self.isUsable) { return .address }
+        // The port alone can also be wrong, for example that of the announcements.
+        return SendTarget(group: firstGroup, port: port, reserved: nil) == nil ? .port : nil
+    }
+
+    /// Those ending in 0 or 255 often serve another purpose.
+    private static func isUsable(_ group: UInt32) -> Bool {
+        SendTarget.isAllowed(group, reserved: nil) && (1...254).contains(group & 0xFF)
+    }
+
+    // MARK: - The streams
+
+    public var streamCount: Int { (channels + Self.channelsPerStream - 1) / Self.channelsPerStream }
+    public var groups: [UInt32] { (0..<streamCount).map { firstGroup &+ UInt32($0) } }
+
+    /// One stream has the name of the card. Several also say which channels they bring.
+    func streamName(_ slot: Int) -> String {
+        guard streamCount > 1 else { return name }
+        let first = slot * Self.channelsPerStream + 1
+        return "\(name) \(first)–\(min(channels, first + Self.channelsPerStream - 1))"
+    }
+
+    /// The number of a session is half the `id`, so that of the next stream is two more.
+    func streamID(_ slot: Int) -> UInt64 { id &+ 2 * UInt64(slot) }
+
+    /// `lastVersion`: the highest one that was ever announced, see `OwnStream`.
+    func streams(lastVersion: UInt64) -> [OwnStream] {
+        groups.enumerated().compactMap { slot, group in
+            // Nobody knows here which groups belong to other devices. So the address comes from a range that
+            // is usual for this, and before it begins, the sender listens whether somebody is there.
+            OwnStream(
+                id: streamID(slot), name: streamName(slot), group: IPv4.text(group), port: port,
+                reserved: nil,
+                format: .l24, channels: min(Self.channelsPerStream, channels - slot * Self.channelsPerStream),
+                lastVersion: lastVersion)
+        }
+    }
+
+    // MARK: - Rolling
+
+    /// From the range that AES67 devices usually share. There is room for all streams that a setup can ever
+    /// have, so the first address stays when somebody needs more channels.
+    public static func randomGroup(using random: inout some RandomNumberGenerator) -> UInt32 {
+        let most = UInt32(sizes.max()! / channelsPerStream)
+        while true {
+            guard let group = SendTarget.suggestion(reserved: nil, using: &random) else { continue }
+            if group & 0xFF <= 255 - most { return group }
+        }
+    }
+
+    public static func randomGroup() -> UInt32 {
+        var random = SystemRandomNumberGenerator()
+        return randomGroup(using: &random)
+    }
+
+    /// Whether the address is from that range. Another one may belong to somebody.
+    public var hasUsualAddress: Bool { groups.allSatisfy(SendTarget.suggestedRange.contains) }
+}
+
+/// The file is written so that a person can read it. Whatever is wrong in it makes all of it invalid.
+extension Setup: Codable {
+    private enum Key: String, CodingKey {
+        case format, id, name, channels, interface, interfaceTitle, address, port
+    }
+
+    private static let format = 1
+
+    public init(from decoder: any Decoder) throws {
+        let values = try decoder.container(keyedBy: Key.self)
+        func wrong(_ key: Key) -> DecodingError {
+            .dataCorruptedError(forKey: key, in: values, debugDescription: "This cannot be used")
+        }
+        guard try values.decode(Int.self, forKey: .format) == Self.format else { throw wrong(.format) }
+        guard let group = IPv4.number(try values.decode(String.self, forKey: .address)) else {
+            throw wrong(.address)
+        }
+        self.init(
+            id: try values.decode(UInt64.self, forKey: .id),
+            name: try values.decode(String.self, forKey: .name),
+            channels: try values.decode(Int.self, forKey: .channels),
+            interface: try values.decode(String.self, forKey: .interface),
+            interfaceTitle: try values.decodeIfPresent(String.self, forKey: .interfaceTitle) ?? "",
+            firstGroup: group,
+            port: try values.decode(UInt16.self, forKey: .port))
+        guard problem == nil else { throw wrong(.format) }
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var values = encoder.container(keyedBy: Key.self)
+        try values.encode(Self.format, forKey: .format)
+        try values.encode(id, forKey: .id)
+        try values.encode(name, forKey: .name)
+        try values.encode(channels, forKey: .channels)
+        try values.encode(interface, forKey: .interface)
+        try values.encode(interfaceTitle, forKey: .interfaceTitle)
+        try values.encode(IPv4.text(firstGroup), forKey: .address)
+        try values.encode(port, forKey: .port)
+    }
+}
