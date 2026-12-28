@@ -81,8 +81,11 @@ do {
     try icon([16, 20, 24, 32, 40, 48, 64, 256]).write(to: output.appending(path: "Tonewire.ico"))
     for size in [16, 32, 128, 256, 512] {
         for scale in [1, 2] {
-            // As in Apple's template, the plate fills 824 of 1024 points. Very small ones need the room.
-            let picture = render(size * scale, margin: size * scale < 64 ? 0.03 : 0.0977)
+            // macOS 27 puts a gray frame around these two, whatever they look like. Without them it takes the next
+            // larger one.
+            if scale == 1, size < 64 { continue }
+            // As in Apple's template, the plate fills 824 of 1024 points. The small one has whole pixels as its margin.
+            let picture = render(size * scale, margin: size * scale < 64 ? 0.0625 : 0.0977)
             try png(picture).write(to: set.appending(path: "icon_\(size)x\(size)\(scale == 2 ? "@2x" : "").png"))
         }
     }
