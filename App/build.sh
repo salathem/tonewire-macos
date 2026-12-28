@@ -60,8 +60,9 @@ cp App/Info.plist "$PLIST" && cp -R App/Resources/*.lproj "$APP/Contents/Resourc
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $NUMBER" -c "Set :LSMinimumSystemVersion $OLDEST" \
     -c "Set :CFBundleIdentifier $BUNDLE_ID" "$PLIST" || fail "Info.plist"
 [ -z "$DEMO" ] || rm -rf "$APP/Contents/Library"
-swift App/icon.swift "$NEW/Tonewire.iconset" \
-    && iconutil -c icns "$NEW/Tonewire.iconset" -o "$APP/Contents/Resources/Tonewire.icns" || fail "The icon"
+# The icon comes from the folder "brand" of the project "tonewire". Change it there first.
+swift App/Icon/render-icon.swift App/Icon "$NEW/icon" \
+    && iconutil -c icns "$NEW/icon/Tonewire.iconset" -o "$APP/Contents/Resources/Tonewire.icns" || fail "The icon"
 
 STAMP=(--timestamp)
 [ "$IDENTITY" != - ] || STAMP=(--timestamp=none)
