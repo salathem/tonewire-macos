@@ -1,0 +1,34 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 The Tonewire authors
+
+# Takes the packages of a release, also of a draft, and installs, starts and removes them on a fresh Mac.
+name: Installer
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: The release, for example v0.3.1
+        required: true
+
+permissions:
+  # Without it nobody sees a draft. Nothing in here writes.
+  contents: write
+
+jobs:
+  install:
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - name: Get the packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          mkdir packages
+          gh release download "$TAG" --dir packages
+          cd packages && shasum -a 256 -c SHA256SUMS.txt
+      - name: Install, start, install again and remove
+        run: |
+          App/Tests/installer.sh packages/Tonewire-*.pkg packages/Remove*.pkg --this-computer-is-disposable

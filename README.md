@@ -1,8 +1,78 @@
 # Tonewire for macOS
 
-A sound card for the Mac that sends its sound over the network cable, and brings the sound of other devices back from there. Set it up once, choose the card in your programs, and it runs by itself.
+A sound card for your network cable. Every program on the Mac can use sound that a mixing console or another computer sends over the network, and send its own.
 
-**Early version.** It sends and receives with 2 to 64 channels at 48 kHz. 8 channels in both directions at once have run between one Mac and one PC with [Tonewire for Windows](https://github.com/salathem/tonewire-windows) ([what was measured](https://github.com/salathem/tonewire/blob/main/IMPLEMENTATIONS.md)). More than 8 channels, a real console, several talkers at once and everything about clocks: so far only in tests. There is no download yet: build it yourself, or wait.
+![The window with eight channels: on the left what goes out, on the right what comes in](docs/8-channels-light.png)
+
+**[Download the installer](https://github.com/salathem/tonewire-macos/releases/latest)** · [tonewire.org](https://tonewire.org) · [The rules behind it](https://github.com/salathem/tonewire) · [Tonewire for Windows](https://github.com/salathem/tonewire-windows)
+
+- **A sound card with 2, 4, 8, 16, 32 or 64 inputs and outputs,** 48 kHz, for every program.
+- **Sends** its outputs as AES67 streams of up to 8 channels (L24, packets of 1 ms) and announces them.
+- **Receives** up to eight streams, and finds announced ones by itself.
+- **Runs by itself.** Set it up once. It starts with the Mac, connects again after a pulled cable, and follows a sender that moves or changes its channels.
+- **In a network it does not know, it asks before it sends.**
+- **Headphones for every channel:** hold the button and hear only this one, on another device.
+- **Says what is wrong**, and what to do about it. English and German, as macOS itself.
+
+## Is it ready?
+
+**It is an early version.** It has run on one Mac, together with one PC with Tonewire for Windows. Please try it yourself before you rely on it at an event.
+
+| Measured | Result |
+|---|---|
+| Mac to PC and PC to Mac at the same time, 8 channels each way, more than two hours | No packet lost |
+| Cable out and in again, three times | Sound back 4 to 6 seconds after plugging in. Nearly all of that is macOS getting its address |
+| The card and all streams at the speed of another sound card | Within one millionth |
+
+Everything that was measured, also what went wrong: [IMPLEMENTATIONS](https://github.com/salathem/tonewire/blob/main/IMPLEMENTATIONS.md).
+
+**Not tested:** Dante and RAVENNA devices, this version with a real console, more than 8 channels over a real network, several senders at once, and giving the clock in a real network. Nobody has certified it, and it does not claim to conform to AES67.
+
+## Install
+
+You need macOS 26 or later, on a Mac with an Apple chip or an Intel processor, and a network cable. It never sends over Wi-Fi.
+
+1. Download `Tonewire-….pkg` from the [latest release](https://github.com/salathem/tonewire-macos/releases/latest).
+2. Close programs that are recording or playing: the audio system of the Mac starts again once. If a program stays silent afterwards, quit it and open it again.
+3. Open the file. It is signed, and Apple has checked it. It asks for your password because the sound card is there for the whole Mac.
+4. Open Tonewire in the Applications folder, choose the number of channels and the network port with the cable.
+5. macOS asks for the microphone and the local network. Allow both. Tonewire only takes the sound of its own card, but macOS calls that a microphone, and shows its dot for it.
+6. On the right, choose **Add a stream …**. Announced streams appear by themselves, sometimes only after a minute.
+7. Choose **Tonewire** as the output or input in your programs.
+
+**What the installer changes:** it puts `Tonewire.app` into Applications and `Tonewire.driver` into `/Library/Audio/Plug-Ins/HAL`. The driver runs in a process of its own, not in the kernel. There is no account, no update service, and nothing is sent to us.
+
+**To remove it:** quit Tonewire (right click on its icon in the menu bar), open `Remove-Tonewire-sound-card.pkg` from the same release, and drag the app to the Trash. Your settings stay in `~/Library/Application Support/Tonewire` until you delete that folder.
+
+**Check the file:** the release shows its SHA-256. In Terminal, `shasum -a 256 Tonewire-….pkg` must give the same.
+
+## Good to know
+
+**Latency.** You choose it in milliseconds: 3 to 100 for sending, 3 to 500 for receiving, also for every stream alone. Both add up. If the window counts *late* packets, take more. Against *lost* packets, a higher latency does not help: check the cable and the switch. At 3 ms a Mac has almost nothing in reserve.
+
+**Sending in somebody else's network.** Ask first. Tonewire listens before it sends, never uses an address that is taken, and never sends over Wi-Fi. But your streams still use the bandwidth of others.
+
+**Clocks.** The card and all streams follow the clock of the network if there is one, otherwise a sound card that you choose, otherwise the Mac. If nobody else gives a clock, Tonewire can do it. That is off until you turn it on, and it counts only for the network where you did.
+
+**Other programs that need the ports 319 and 320,** for example those of Dante: Tonewire opens them where it sends or gives the clock, and shares them. A program that wants them for itself alone cannot start as long as that is so. Then choose **Not here** in this network.
+
+**Listening to one channel.** A limiter keeps the headphones below full level. It does not protect your ears if the volume of the device is high.
+
+**Something does not work?** The window says why; click on the title of a field for the whole sentence. Then open an [issue](https://github.com/salathem/tonewire-macos/issues), without private addresses and names.
+
+## Build it yourself
+
+You need macOS 26 and Xcode 26 or later. Nothing else has to be installed or downloaded.
+
+```
+App/build.sh out        # puts Tonewire.app there
+Driver/build.sh out     # puts Tonewire.driver there. Installing it needs a password, see Driver/package
+App/test.sh             # the app and the driver together, in a stand-in for the audio system of macOS
+Driver/test.sh          # the driver alone
+swift test              # everything else
+```
+
+[CONTRIBUTING](CONTRIBUTING.md) explains the tests.
 
 | Folder | What it is |
 |---|---|
@@ -11,18 +81,11 @@ A sound card for the Mac that sends its sound over the network cable, and brings
 | `Sources/TonewireEngine` | Brings the sound of the card into the network and the streams of others to the card, and tries again for ever if something is missing |
 | `Sources/TonewireCore`, `TonewireNet`, `TonewireAudio` | The library below. It works without the app and the driver |
 
-```
-App/build.sh out        # puts Tonewire.app there
-Driver/build.sh out     # puts Tonewire.driver there. Installing it needs a password, see Driver/package
-App/test.sh             # the app and the driver together, in a stand-in for the audio system of macOS
-Driver/test.sh          # the driver alone
-```
+## Trademarks and license
 
-**While it runs,** macOS shows the dot for the microphone, because it calls every sound from a sound card that. And it listens on the ports 319 and 320 for the clock of the network. Other programs that need these ports for this Mac alone, perhaps AirPlay, may not get their messages. Nobody has tried that.
+Dante is a trademark of Audinate. Mac and macOS are trademarks of Apple. This project is not made, endorsed or certified by any of them or by the AES.
 
-**Clocks.** Our card and all streams follow the clock of the network if there is one, otherwise a sound card that you choose, otherwise the Mac. If nobody else gives a clock, the app can do it. That is off until you turn it on, and it counts only for the network where you did.
-
-**Listening to one channel.** Every channel has headphones: press them to hear it, on a device that you choose, not on the Tonewire card. A limiter keeps that below full level. It does not protect your ears if the volume of the device is high.
+Apache License 2.0, see [LICENSE](LICENSE) and [NOTICE](NOTICE).
 
 ## The library
 
@@ -256,7 +319,3 @@ The random tests always use the same numbers. `TONEWIRE_ROUNDS=3000 swift test -
 ## Working on it
 
 See [CONTRIBUTING.md](CONTRIBUTING.md). The rules and what real devices do are in the [Tonewire project](https://github.com/salathem/tonewire).
-
-## License
-
-Apache License 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).

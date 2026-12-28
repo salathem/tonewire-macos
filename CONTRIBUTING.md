@@ -28,5 +28,6 @@ No code under a copyleft license (GPL, AGPL), and nothing taken from inside clos
 - The real-time thread takes no lock, waits for nothing and allocates no memory. Tests count the allocations.
 - Everything from the network is untrusted. Damaged packets must never crash anything.
 - Only `SendSocket` sends, and it asks `SendTarget` before every packet.
-- The network clock is only listened to. This software never sends a PTP message.
+- Only `NetworkClockLeader` sends a PTP message, and only if somebody has turned that on in this network. Everything else only listens.
+- Nothing goes out without a `SendPermit`: somebody has to have allowed it in this network.
 - Sound begins and ends with a fade. A wrong format stays silent.

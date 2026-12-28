@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 The Tonewire authors
+
+# Builds the app and the driver, and runs the tests that do not measure time. A shared computer is too
+# uneven for the others: they run on a Mac before every release.
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - name: Which tools
+        run: sw_vers; xcodebuild -version; swift --version
+      - name: The driver
+        run: Driver/build.sh out
+      - name: The app
+        run: App/build.sh out
+      - name: Rules and calculations
+        run: swift test --filter TonewireCoreTests
