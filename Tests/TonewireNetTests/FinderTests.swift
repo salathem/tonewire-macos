@@ -52,7 +52,8 @@ extension LoopbackTests {
     @Suite struct FinderTests {
         private static let announcement = Sample.sap(Sample.sdp)
         private static let found = AnnouncementList.Entry(
-            stream: Sample.stream, source: address("192.0.2.1"), seenRecently: true)
+            stream: Sample.stream, source: address("192.0.2.1"), seenRecently: true,
+            identity: Announcement.Identity(session: 1, origin: "192.0.2.1"))
 
         @Test("Section 4: hears announcements, and leaves the group when it is done") func hears() async {
             let search = Search()
@@ -115,7 +116,9 @@ extension LoopbackTests {
         func rarelyRepeated() async {
             let search = Search()
             defer { search.finder.stop() }
-            let quiet = AnnouncementList.Entry(stream: Sample.stream, source: Self.found.source, seenRecently: false)
+            let quiet = AnnouncementList.Entry(
+                stream: Sample.stream, source: Self.found.source, seenRecently: false,
+                identity: Self.found.identity)
             search.start()
             #expect(await search.send(Self.announcement) { search.streams == [Self.found] })
             for _ in 0..<3 {

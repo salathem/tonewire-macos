@@ -47,15 +47,15 @@ private final class HalfHour {
         beginning = time.value
         (due, stepDue) = (time.value, time.value)
         samples = (0..<Self.frames * Self.channels).map { Self.value($0 % Self.channels) }
-        worker = Worker(Worker.Parts(card: card, openOutlet: network.open) { toNetwork, now in
-            toNetwork.bridge.status(at: now).isPlaying
-        })
+        worker = Worker(Worker.Parts(
+            card: card, openOutlet: network.open, openInlet: network.listen, openSearch: network.search,
+            flows: { toNetwork, now in toNetwork.bridge.status(at: now).isPlaying }))
         card.change { $0.driver = CardState.Driver(name: "Stage", channels: Self.channels) }
     }
 
     deinit { room.deallocate() }
 
-    var dropouts: Int { worker.job?.toNetwork.bridge.status(at: time.value).dropouts ?? 0 }
+    var dropouts: Int { worker.sending?.toNetwork.bridge.status(at: time.value).dropouts ?? 0 }
 
     func run(_ seconds: Double, _ each: () -> Void = {}) {
         for _ in 0..<Int(seconds * 1000) {
@@ -64,7 +64,7 @@ private final class HalfHour {
             record(until: now)
             if now >= stepDue {
                 stepDue = now + FrameTime.second / 4
-                light = worker.step(at: now, setup: .test(channels: Self.channels)).light
+                light = worker.step(at: now, Worker.Wish(setup: .test(channels: Self.channels))).light
             }
             send(at: now)
             each()
@@ -90,7 +90,7 @@ private final class HalfHour {
     }
 
     private func send(at now: Int64) {
-        guard let toNetwork = worker.job?.toNetwork else { return }
+        guard let toNetwork = worker.sending?.toNetwork else { return }
         (isPerfect, isSilent) = (true, true)
         let steepest = 1.6 * Float(Self.channels) / 20 / 240
         for slot in 0..<Self.channels / 8 {
@@ -135,7 +135,7 @@ private final class HalfHour {
             let (after, light) = (it.dropouts, it.light)
             #expect(isEveryBlockPerfect && after == before && light == .green, "round \(round)")
             switch round % 3 {
-            case 0: it.card.change { ($0.isLoaded, $0.isBroken) = (false, true) }
+            case 0: it.card.change { $0.restart() }
             case 1: it.card.change { $0.isMute = true }
             default: it.card.restart()
             }
@@ -147,7 +147,7 @@ private final class HalfHour {
             let isPerfect = it.isPerfect
             #expect(isPerfect, "round \(round)")
         }
-        let status = it.worker.job?.toNetwork.bridge.status(at: HostClock.now)
+        let status = it.worker.sending?.toNetwork.bridge.status(at: HostClock.now)
         print("Engine: half an hour, \(perfect) of \(blocks) blocks perfect, \(status?.dropouts ?? -1) fades")
         let (mistakes, wrongOpenings) = (it.mistakes, it.card.now.mistakes)
         let outlets = it.network.now.outlets

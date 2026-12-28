@@ -43,7 +43,9 @@ import TonewireTestSupport
         for expected in [announced(96, formats: 2), announced(96, by: address("192.0.2.7"))] {
             let bench = ReceiverBench(talker, expecting: expected)
             bench.run(3)
-            #expect(bench.status() == StreamStatus(state: .otherPayloadType(99)) && bench.blocks.isEmpty)
+            // Two channels with three bytes each.
+            #expect(bench.status() == StreamStatus(state: .otherPayloadType(99), bytesPerFrame: 6))
+            #expect(bench.blocks.isEmpty)
             #expect(bench.receiver.talker(in: 0) == nil)
             // The talker is corrected: it plays by itself, and nobody has to fear anything any more.
             bench.talkers[0]!.payloadType = 96

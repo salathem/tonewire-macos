@@ -5,6 +5,32 @@ import TonewireAudio
 import TonewireCore
 import TonewireNet
 
+/// How late the sound comes because of this computer, in milliseconds. Less is faster, more is safer against
+/// dropouts.
+public enum SoundDelay {
+    public static let sending = 3...100
+    /// Longer than for what goes out: some devices send in bursts, and some places need the sound later on
+    /// purpose.
+    public static let receiving = 3...500
+    public static let usual = 10
+
+    static func inRange(_ delay: Int, _ range: ClosedRange<Int>) -> Int {
+        min(max(delay, range.lowerBound), range.upperBound)
+    }
+
+    /// So many frames the card should give and take at once, so that these delays are possible at all. Larger
+    /// blocks cost less, and a busy computer drops them less often.
+    static func cardFrames(sending: Int, receiving: [Int]) -> Int {
+        // What goes out waits until the block of the card is full, and then for its packet.
+        let out = (Double(sending) - 1.9) * 48
+        // What comes in has to be there before the card begins to play the block, and then for all of it. On
+        // top comes the packet itself.
+        let into = receiving.map { (Double($0) - 1.7) * 48 / 2 }
+        let most = min(out, into.min() ?? .infinity)
+        return [256, 128, 64].first { Double($0) <= most } ?? 32
+    }
+}
+
 /// Everything that somebody decides, once. Nothing else can be set.
 ///
 /// Channel 1 of the card is always channel 1 of the first stream, and so on. Every eight channels are a
@@ -23,8 +49,6 @@ public struct Setup: Equatable, Sendable {
     }
 
     public static let sizes = [2, 4, 8, 16, 32, 64]
-    /// What the app offers. Nobody has tried more than one stream with real devices yet.
-    public static let offeredSizes = [2, 4, 8]
     public static let channelsPerStream = NetworkChannel.channelsPerSlot
     public static let usualPort: UInt16 = 5004
     /// In UTF-16 units, as the driver counts them.
@@ -42,11 +66,20 @@ public struct Setup: Equatable, Sendable {
     /// Where the first stream goes. The next one goes to the next address, and so on.
     public var firstGroup: UInt32
     public var port: UInt16
+    /// `false`: this computer only listens. Nothing goes out, and the address waits until it is needed.
+    public var sends: Bool
+    /// For what goes out, and for all streams that come in and have none of their own. In milliseconds, see
+    /// `SoundDelay`.
+    public var sendDelay: Int { didSet { sendDelay = SoundDelay.inRange(sendDelay, SoundDelay.sending) } }
+    public var receiveDelay: Int {
+        didSet { receiveDelay = SoundDelay.inRange(receiveDelay, SoundDelay.receiving) }
+    }
 
     public init(
         id: UInt64, name: String, channels: Int, interface: String, interfaceTitle: String = "",
         firstGroup: UInt32,
-        port: UInt16 = usualPort
+        port: UInt16 = usualPort, sends: Bool = true,
+        sendDelay: Int = SoundDelay.usual, receiveDelay: Int = SoundDelay.usual
     ) {
         self.id = id
         self.name = name
@@ -55,6 +88,16 @@ public struct Setup: Equatable, Sendable {
         self.interfaceTitle = interfaceTitle
         self.firstGroup = firstGroup
         self.port = port
+        self.sends = sends
+        self.sendDelay = SoundDelay.inRange(sendDelay, SoundDelay.sending)
+        self.receiveDelay = SoundDelay.inRange(receiveDelay, SoundDelay.receiving)
+    }
+
+    /// The streams and the card stay as they are. Whatever is different does not interrupt them.
+    func isSameWork(as other: Setup) -> Bool {
+        var copy = other
+        (copy.sendDelay, copy.receiveDelay, copy.interfaceTitle) = (sendDelay, receiveDelay, interfaceTitle)
+        return copy == self
     }
 
     /// `nil`: it can be used.
@@ -78,8 +121,13 @@ public struct Setup: Equatable, Sendable {
     public var streamCount: Int { (channels + Self.channelsPerStream - 1) / Self.channelsPerStream }
     public var groups: [UInt32] { (0..<streamCount).map { firstGroup &+ UInt32($0) } }
 
+    /// One of our own streams goes there. Whoever took it back in would hear himself.
+    func isOwn(_ group: UInt32?, _ port: UInt16) -> Bool {
+        sends && port == self.port && group.map(groups.contains) == true
+    }
+
     /// One stream has the name of the card. Several also say which channels they bring.
-    func streamName(_ slot: Int) -> String {
+    public func streamName(_ slot: Int) -> String {
         guard streamCount > 1 else { return name }
         let first = slot * Self.channelsPerStream + 1
         return "\(name) \(first)–\(min(channels, first + Self.channelsPerStream - 1))"
@@ -125,9 +173,11 @@ public struct Setup: Equatable, Sendable {
 /// The file is written so that a person can read it. Whatever is wrong in it makes all of it invalid.
 extension Setup: Codable {
     private enum Key: String, CodingKey {
-        case format, id, name, channels, interface, interfaceTitle, address, port
+        case format, id, name, channels, interface, interfaceTitle, address, port, sends, sendDelay,
+            receiveDelay
     }
 
+    /// Version 0.1 reads this too, and takes no notice of what it does not know. It always sends.
     private static let format = 1
 
     public init(from decoder: any Decoder) throws {
@@ -146,7 +196,10 @@ extension Setup: Codable {
             interface: try values.decode(String.self, forKey: .interface),
             interfaceTitle: try values.decodeIfPresent(String.self, forKey: .interfaceTitle) ?? "",
             firstGroup: group,
-            port: try values.decode(UInt16.self, forKey: .port))
+            port: try values.decode(UInt16.self, forKey: .port),
+            sends: try values.decodeIfPresent(Bool.self, forKey: .sends) ?? true,
+            sendDelay: try values.decodeIfPresent(Int.self, forKey: .sendDelay) ?? SoundDelay.usual,
+            receiveDelay: try values.decodeIfPresent(Int.self, forKey: .receiveDelay) ?? SoundDelay.usual)
         guard problem == nil else { throw wrong(.format) }
     }
 
@@ -160,5 +213,9 @@ extension Setup: Codable {
         try values.encode(interfaceTitle, forKey: .interfaceTitle)
         try values.encode(IPv4.text(firstGroup), forKey: .address)
         try values.encode(port, forKey: .port)
+        // Whoever changes nothing should find the same file as before.
+        if !sends { try values.encode(sends, forKey: .sends) }
+        if sendDelay != SoundDelay.usual { try values.encode(sendDelay, forKey: .sendDelay) }
+        if receiveDelay != SoundDelay.usual { try values.encode(receiveDelay, forKey: .receiveDelay) }
     }
 }

@@ -43,6 +43,7 @@ public final class StreamFinder: Sendable {
         let joins = Atomic(0)
     }
 
+    private let latest = Mutex(Report())
     private let source: Source
     /// When it is replaced, the one before stops.
     private let search = Mutex<Search?>(nil)
@@ -66,9 +67,14 @@ public final class StreamFinder: Sendable {
             search?.isClosing.store(true, ordering: .relaxed)
             search = new
         }
-        let error = startThread("Tonewire find") { [source] in Self.run(new, source, report) }
+        let error = startThread("Tonewire find") { [source, weak self] in
+            Self.run(new, source, { new in self?.latest.withLock { $0 = new } }, report)
+        }
         if error != 0 { report(Report(problem: NetworkProblem(number: error))) }
     }
+
+    /// The same as in the last report, but it also knows when everything was announced last.
+    public var current: Report { latest.withLock(\.self) }
 
     /// After that at most one more report comes, one that was already underway.
     public func stop() {
@@ -81,7 +87,9 @@ public final class StreamFinder: Sendable {
     /// For tests: how often it has joined the group and the network was told.
     var joins: Int { search.withLock { $0?.joins.load(ordering: .relaxed) } ?? 0 }
 
-    private static func run(_ search: Search, _ source: Source, _ report: (Report) -> Void) {
+    private static func run(
+        _ search: Search, _ source: Source, _ note: (Report) -> Void, _ report: (Report) -> Void
+    ) {
         let packet = UnsafeMutableRawBufferPointer.allocate(byteCount: GroupSocket.packetLimit, alignment: 16)
         let details = UnsafeMutableRawBufferPointer.allocate(byteCount: GroupSocket.detailsLimit, alignment: 16)
         var list = AnnouncementList()
@@ -146,6 +154,7 @@ public final class StreamFinder: Sendable {
                 usleep(200_000)
             }
             let new = Report(streams: list.list(at: now), problem: problem)
+            if !search.isClosing.load(ordering: .relaxed) { note(new) }
             guard new != reported, !search.isClosing.load(ordering: .relaxed) else { continue }
             reported = new
             report(new)

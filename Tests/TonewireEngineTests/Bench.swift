@@ -19,6 +19,7 @@ final class Bench {
     private static let step = FrameTime.second / 4
     private let time: Clock
     var setup: Setup?
+    var incoming = Incoming()
     var asleep: Int64 = 0
     /// Somebody has just set it up. It ends when the card has the name.
     var mayRename: Bool {
@@ -45,16 +46,27 @@ final class Bench {
         network.change { $0.clock = hasClock ? PretendedNetwork.clock : nil }
         let list = List()
         // The sound itself has tests of its own. Here it goes through as soon as the card is open.
-        let parts = Worker.Parts(card: card, openOutlet: network.open, flows: { [card] _, _ in card.isOpen })
-        worker = Worker(parts, remember: { list.all.append($0) }) { [rename] _ in rename.value = 0 }
+        let parts = Worker.Parts(
+            card: card, openOutlet: network.open, openInlet: network.listen, openSearch: network.search,
+            flows: { [card] _, _ in card.isOpen }, neededDriver: 1)
+        worker = Worker(
+            parts,
+            Worker.Listeners(
+                announced: { list.all.append($0) }, named: { [rename] _ in rename.value = 0 },
+                followed: { list.followed.append(($0, $1)) }))
         self.list = list
         card.watch { [news] in news.value = 1 }
     }
 
-    private final class List { var all: [UInt64] = [] }
+    private final class List {
+        var all: [UInt64] = []
+        var followed: [(old: IncomingStream, new: IncomingStream)] = []
+    }
     private let list: List
     private let news = Counter(0)
     var versions: [UInt64] { list.all }
+    /// Which streams were found again elsewhere, or have another name.
+    var followed: [(old: IncomingStream, new: IncomingStream)] { list.followed }
     var now: Int64 { time.now.value }
     private let beginning: Int64 = 1_000_000 * FrameTime.second
     /// In seconds.
@@ -75,7 +87,10 @@ final class Bench {
         let hasNews = news.value == 1
         news.value = 0
         report = worker.step(
-            at: now, asleep: asleep, setup: setup, mayRename: mayRename, hasNews: hasNews)
+            at: now, asleep: asleep, Worker.Wish(setup: setup, incoming: incoming, mayRename: mayRename),
+            hasNews: hasNews)
+        // Like the engine, which stores it.
+        for one in list.followed { incoming.replace(one.old, with: one.new) }
         if report.light != lights.last?.light { lights.append((seconds, report.light)) }
     }
 

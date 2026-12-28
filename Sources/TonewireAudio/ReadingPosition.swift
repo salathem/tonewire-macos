@@ -20,6 +20,8 @@ struct ReadingPosition {
     private static let measuredFor = 0.25
     /// So much more than what was missing at most until then.
     private static let reserve = 0.002
+    /// The same if somebody has chosen the delay himself. The real reserve is then in what he has chosen.
+    private static let exactReserve = 0.0001
     private static let (moreAtOnce, moreAtMost) = (0.003, 0.017)
     /// If the sound is that much older than what is asked for, there is none any more.
     private static let goneAfter = 0.5
@@ -44,6 +46,9 @@ struct ReadingPosition {
     private(set) var dropouts = 0
     /// In seconds.
     private(set) var delay = 0.0
+    /// How much sound was still there after this block was taken, in seconds. The next one has to come before that
+    /// is used up. 0: sound was missing, for whatever reason. `nil`: nothing was playing.
+    private(set) var reserve: Double?
 
     // What the writer has brought.
     private var newest = SoundRing.Block()
@@ -94,17 +99,21 @@ struct ReadingPosition {
     /// Finds the places for the next frames of the reader, of which the first one is played at `time`. The result is
     /// how many it has found. After these there is silence.
     ///
-    /// - Parameter minimum: the delay should not be shorter than this, in seconds.
+    /// - Parameters:
+    ///   - minimum: the delay should not be shorter than this, in seconds.
+    ///   - isExact: somebody wants exactly this one. Then nothing is added in advance, only after sound was
+    ///     really missing.
     mutating func advance(
-        by frames: Int, at time: Int64, minimum: Double, through ring: SoundRing,
+        by frames: Int, at time: Int64, minimum: Double, isExact: Bool = false, through ring: SoundRing,
         _ places: UnsafeMutablePointer<Int>, _ fractions: UnsafeMutablePointer<Double>
     ) -> Int {
         let duration = Double(frames) / readerRate
+        reserve = nil
         if phase == .leaving, remaining == 0 { phase = .silent }
         noticePause(before: time, duration)
         takeBlocks(of: ring)
         longestRead = max(longestRead, duration)
-        decide(frames, time, duration, minimum)
+        decide(frames, time, duration, minimum, isExact)
         silence = phase == .playing ? 0 : min(silence, Int.max / 2) + frames
         switch phase {
         case .silent:
@@ -126,6 +135,15 @@ struct ReadingPosition {
     private func split(_ way: Double) -> (Int, Double) {
         let whole = way.rounded(.down)
         return (place + Int(whole), way - whole)
+    }
+
+    /// One of the two sides has stopped, and will go on with blocks of another size. What was measured before
+    /// is worth nothing for that, and what was missing neither. It measures anew from the next block of the
+    /// writer on.
+    mutating func startOver() {
+        if phase == .playing { leave() }
+        newest.frames = 0
+        (since, extra, longestRead, isLate) = (nil, 0, 0, false)
     }
 
     private mutating func leave() {
@@ -171,10 +189,13 @@ struct ReadingPosition {
     private mutating func loseSound() {
         guard phase == .playing else { return }
         dropouts += 1
+        reserve = 0
         leave()
     }
 
-    private mutating func decide(_ frames: Int, _ time: Int64, _ duration: Double, _ minimum: Double) {
+    private mutating func decide(
+        _ frames: Int, _ time: Int64, _ duration: Double, _ minimum: Double, _ isExact: Bool
+    ) {
         guard newest.frames > 0 else { return }
         let written = Double(newest.frames) / rate
         // So much later than the newest frame ends this block begins. At its end, `duration` more is missing.
@@ -203,12 +224,13 @@ struct ReadingPosition {
         }
         if isLate { missingThen = max(missingThen, lag + duration) }
         guard phase == .silent else { return }
-        begin(frames, time, minimum)
+        begin(frames, time, minimum, isExact)
     }
 
-    private mutating func begin(_ frames: Int, _ time: Int64, _ minimum: Double) {
+    private mutating func begin(_ frames: Int, _ time: Int64, _ minimum: Double, _ isExact: Bool) {
         let missing = lag + longestRead
-        let more = missingThen - missing - Self.reserve
+        let inAdvance = isExact ? Self.exactReserve : Self.reserve
+        let more = missingThen - missing - inAdvance
         var extra = extra
         if isLate, more <= Self.moreAtMost {
             // If it has been missing for half a second, it is no exception any more. Then it takes all it needs.
@@ -216,7 +238,8 @@ struct ReadingPosition {
             extra = min(Self.moreAtMost, extra + min(max(0, more - extra) + 0.0005, atOnce))
         }
         // It only looks once per block. In between, a little more may be missing.
-        let needed = missing + min(longestRead, longestWritten) + Double(half + 1) / rate + Self.reserve + extra
+        let between = isExact ? 0 : min(longestRead, longestWritten)
+        let needed = missing + between + Double(half + 1) / rate + inAdvance + extra
         let delay = max(needed, minimum)
         let target = target(at: time, delay)
         let whole = target.rounded(.down)
@@ -232,6 +255,7 @@ struct ReadingPosition {
         (self.needed, self.delay, self.extra) = (needed, delay, extra)
         (self.place, self.fraction, speed, step) = (place, fraction, 0, rate / readerRate)
         (isLate, waitingSince, phase) = (false, nil, .playing)
+        reserve = Double(end - last - 1) / rate
     }
 
     private mutating func goOn(
@@ -248,11 +272,13 @@ struct ReadingPosition {
         let aim = min(max(deviation * 0.5, -Self.speedLimit), Self.speedLimit)
         let speed = speed + (aim - speed) * min(1, duration / 0.25)
         let step = rate / readerRate * (1 + speed)
-        guard place + Int(fraction + Double(frames - 1) * step) + half < end else {
+        let last = place + Int(fraction + Double(frames - 1) * step) + half
+        guard last < end else {
             // Too late. By how much shows only when it is there.
             (isLate, missingThen) = (true, lag + duration)
             return loseSound()
         }
+        reserve = Double(end - last - 1) / rate
         (self.speed, self.step) = (speed, step)
     }
 

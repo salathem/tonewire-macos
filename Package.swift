@@ -50,7 +50,8 @@ let package = Package(
             name: "StandIn", path: "App/Tests/StandIn",
             cSettings: [.headerSearchPath("../../../Driver/Tests/StandIn/include")]),
         .executableTarget(
-            name: "CardTest", dependencies: ["TonewireEngine", "TonewireAudio", "TonewireNet", "StandIn"],
+            name: "CardTest",
+            dependencies: ["TonewireEngine", "TonewireAudio", "TonewireNet", "TonewireCore", "StandIn"],
             path: "App/Tests/Card", swiftSettings: optimized + demo),
         // Talkers and sounds that all test targets use. Not part of the products.
         .target(

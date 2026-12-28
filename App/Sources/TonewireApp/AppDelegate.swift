@@ -85,11 +85,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         let isSystem = NSAppleEventManager.shared().currentAppleEvent?
             .attributeDescriptor(forKeyword: AEKeyword(kAEQuitReason)) != nil
         // As long as something is missing, there is no sound to lose.
-        guard !isSystem, model.engine.report.light.isFine else { return .terminateNow }
+        model.look(after: 0)
+        guard !isSystem, model.hasSoundToLose else { return .terminateNow }
         let alert = NSAlert()
         alert.messageText = Words.quitTitle.text
-        alert.informativeText = Words.quitText.text
-        alert.addButton(withTitle: Words.quitStay.text)
+        let sends = model.engine.setup?.sends != false
+        alert.informativeText = (sends ? Words.quitText : .quitListeningText).text
+        alert.addButton(withTitle: (sends ? Words.quitStay : .quitStayListening).text)
         alert.addButton(withTitle: Words.quitButton.text)
         NSApp.activate()
         return alert.runModal() == .alertSecondButtonReturn ? .terminateNow : .terminateCancel
@@ -133,6 +135,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     }
 
     func windowWillClose(_: Notification) { look(every: 1) }
+
+    /// Another window covers it, or it is on another desktop. Then nobody sees the bars.
+    func windowDidChangeOcclusionState(_: Notification) {
+        guard let window, window.isVisible else { return }
+        look(every: window.occlusionState.contains(.visible) ? 1 / 15 : 1)
+    }
 
     private func look(every seconds: Double) {
         timer?.invalidate()

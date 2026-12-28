@@ -43,7 +43,7 @@ final class TestFolder {
         var setup = Setup.test(name: "Bühne «gross»", channels: 64, id: .max)
         setup.interfaceTitle = ""
         try folder.store.save(setup)
-        #expect(folder.store.load() == .setup(setup))
+        #expect(folder.store.load() == .found(setup))
         let text = try String(contentsOf: folder.file, encoding: .utf8)
         #expect(text.contains("\"address\" : \"239.69.10.1\"") && text.contains("\"channels\" : 64"))
         // There was nothing to keep, and nothing to change.
@@ -59,7 +59,7 @@ final class TestFolder {
         try folder.write(text)
         #expect(folder.store.load() == .unreadable)
         try folder.store.save(.test())
-        #expect(folder.store.load() == .setup(.test()))
+        #expect(folder.store.load() == .found(.test()))
         #expect(try Data(contentsOf: folder.previous) == Data(text.utf8))
     }
 
@@ -96,7 +96,7 @@ final class TestFolder {
             }
             if Bool.random(using: &random) { bytes.removeLast(.random(in: 0...bytes.count, using: &random)) }
             try Data(bytes).write(to: folder.file)
-            if case .setup(let setup) = folder.store.load() { #expect(setup.problem == nil) }
+            if case .found(let setup) = folder.store.load() { #expect(setup.problem == nil) }
         }
     }
 

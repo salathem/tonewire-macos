@@ -6,6 +6,18 @@
 /// Treat it as a suggestion, not as the truth. Some talkers send another payload type
 /// than the one they announce.
 public struct Announcement: Equatable, Sendable {
+    /// Which stream it is, whatever else changes: its name, its address or its format. From the `o=` line.
+    public struct Identity: Hashable, Sendable {
+        public let session: UInt64
+        /// The address of whoever has created it, as it stands there. Empty: there is none.
+        public let origin: String
+
+        public init(session: UInt64, origin: String) {
+            self.session = session
+            self.origin = origin
+        }
+    }
+
     public struct Stream: Equatable, Sendable {
         public let name: String
         public let group: String
@@ -50,6 +62,8 @@ public struct Announcement: Equatable, Sendable {
     /// The first number in its `o=` line. Together with `source` it says which stream this is, also after
     /// its description has changed. `nil`: there is no such number.
     public let session: UInt64?
+    /// The same with the address in that line. `nil`: there is no such number.
+    public let identity: Identity?
     /// The talker withdraws it. Then `streams` is empty.
     public let isDeletion: Bool
     public let streams: [Stream]
@@ -67,7 +81,7 @@ public struct Announcement: Equatable, Sendable {
         source = UInt32(truncatingIfNeeded: id)
         isDeletion = raw[0] & 0x04 != 0
         guard !isDeletion else {
-            (session, streams) = (nil, [])
+            (session, identity, streams) = (nil, nil, [])
             return
         }
         // The second byte is the length of the authentication data, which nobody here can check.
@@ -83,7 +97,8 @@ public struct Announcement: Equatable, Sendable {
         guard raw[start...].starts(with: "v=0".utf8),
               let content = Self.read(String(decoding: raw[start...], as: UTF8.self))
         else { return nil }
-        (session, streams) = content
+        (identity, streams) = content
+        session = identity?.session
     }
 
     /// One `m` line and what follows it.
@@ -99,9 +114,9 @@ public struct Announcement: Equatable, Sendable {
 
     /// Every line is one letter, an equals sign and the rest. What comes before the first
     /// `m` line applies to all sections.
-    private static func read(_ text: String) -> (session: UInt64?, streams: [Stream])? {
+    private static func read(_ text: String) -> (identity: Identity?, streams: [Stream])? {
         var name = ""
-        var session: UInt64?
+        var identity: Identity?
         var group: Substring?
         var clock: String?
         var sections: [Section] = []
@@ -115,7 +130,10 @@ public struct Announcement: Equatable, Sendable {
             case "s" where sections.isEmpty:
                 name = cleaned(rest)
             case "o" where sections.isEmpty:
-                session = words.dropFirst().first.flatMap { UInt64($0) }
+                // `- 4711 1 IN IP4 192.0.2.1`
+                identity = words.dropFirst().first.flatMap { UInt64($0) }.map {
+                    Identity(session: $0, origin: words.count > 5 ? cleaned(words[5]) : "")
+                }
             case "c":
                 // `IN IP4 239.69.1.2/32`, the part after the slash may be missing.
                 guard words.count == 3, words[1] == "IP4",
@@ -146,7 +164,7 @@ public struct Announcement: Equatable, Sendable {
             }
         }
         let streams = sections.compactMap { stream($0, name: name, group: group, clock: clock) }
-        return (session, Array(streams.prefix(streamLimit)))
+        return (identity, Array(streams.prefix(streamLimit)))
     }
 
     /// `nil`: no audio we could receive.

@@ -76,7 +76,7 @@ private let app = URL(filePath: #filePath).deletingLastPathComponent().appending
             .notSetUp, .preparing, .checkingAddress, .cardNotInstalled, .cardNotLoaded, .microphoneQuestion,
             .microphoneDenied, .cardFails(-1), .audioSystemHangs, .addressTaken(by: 1), .addressNotAllowed,
             .network(.noInterface), .network(.noAddress), .network(.wiFi), .network(.portTaken),
-            .network(.notPermitted(1)), .network(.system(1)),
+            .network(.notPermitted(1)), .network(.system(1)), .cardOutdated, .checkingStreams, .nothingChosen,
         ]
         var titles: Set<String> = []
         for light in [Light.green, .yellow] + reasons.map(Light.orange) {
@@ -159,6 +159,8 @@ private let app = URL(filePath: #filePath).deletingLastPathComponent().appending
         let (login, memory) = (PretendedLogin(), PretendedMemory())
         let engine: Engine
         let model: AppModel
+        /// Not the one of the user.
+        let pasteboard = NSPasteboard(name: NSPasteboard.Name("org.tonewire.test.\(UUID().uuidString)"))
 
         init(
             _ setup: Setup? = nil,
@@ -172,7 +174,9 @@ private let app = URL(filePath: #filePath).deletingLastPathComponent().appending
             }
             engine = Engine(store: folder.store, card: card, network: network)
             memory.hasAskedAboutLogin = setup != nil
-            model = AppModel(engine, login: login, memory: memory) { interfaces }
+            model = AppModel(
+                engine, login: login, memory: memory, findInterfaces: { interfaces }, pasteboard: pasteboard,
+                show: { _ in })
             engine.start()
         }
 
@@ -207,10 +211,11 @@ private let app = URL(filePath: #filePath).deletingLastPathComponent().appending
         #expect(model.page == .status && stage.login.calls == ["on"] && stage.memory.hasAskedAboutLogin)
         #expect(model.notice == nil)
         #expect(await stage.until { model.report.light == .green })
-        #expect(stage.card.now.driver == CardState.Driver(name: "Hall left", channels: 4))
+        #expect(stage.card.now.driver.name == "Hall left" && stage.card.now.driver.channels == 4)
         #expect(await stage.until { model.bars.count == 4 })
         // The next time nobody asks again.
-        let next = AppModel(stage.engine, login: stage.login, memory: stage.memory) { [] }
+        let next = AppModel(
+            stage.engine, login: stage.login, memory: stage.memory, findInterfaces: { [] })
         #expect(next.page == .status)
     }
 
@@ -369,12 +374,10 @@ private let app = URL(filePath: #filePath).deletingLastPathComponent().appending
         let stage = Stage(.test())
         defer { stage.engine.stop() }
         #expect(await stage.until { !stage.model.report.descriptions.isEmpty })
-        // Not the one of the user.
-        let pasteboard = NSPasteboard(name: NSPasteboard.Name("org.tonewire.test.\(UUID().uuidString)"))
-        defer { pasteboard.releaseGlobally() }
-        stage.model.copyDescription(to: pasteboard)
-        let text = pasteboard.string(forType: .string) ?? ""
-        #expect(text.hasPrefix("v=0\r\n") && text.contains("239.69.10.1") && stage.model.hasCopied)
+        defer { stage.pasteboard.releaseGlobally() }
+        stage.model.copy(stage.model.report.descriptions[0])
+        let text = stage.pasteboard.string(forType: .string) ?? ""
+        #expect(text.hasPrefix("v=0\r\n") && text.contains("239.69.10.1") && stage.model.copied == "Stage")
     }
 
     @Test("Only ports for a cable, and only the one that can be meant")

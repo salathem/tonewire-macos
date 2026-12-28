@@ -3,6 +3,14 @@
 
 import TonewireAudio
 
+/// The two ways through the card. Each of them is opened alone, so that the one never disturbs the other.
+public enum CardSide: Sendable, CaseIterable {
+    /// What programs play into the card comes to us, and goes into the network.
+    case toNetwork
+    /// What comes from the network goes to the inputs of the card, where programs record it.
+    case fromNetwork
+}
+
 /// The sound card "Tonewire", as the engine sees it: from behind. `TonewireCard` is the real one.
 ///
 /// Only one thread uses it, except `blocks`. Any call may take long, if the audio system is busy.
@@ -20,16 +28,21 @@ public protocol SoundCard: Sendable {
     /// may take another one for its output. `nil`: the name stays as it is.
     func configure(name: String?, channels: Int)
 
-    /// macOS asks the user whether we may take the sound. The answer shows in `look`.
+    /// macOS asks the user whether we may take the sound. The answer shows in `look`. Only `toNetwork` needs
+    /// it.
     func askForPermission()
 
-    /// Takes the sound from now on. If it was open, it is closed first.
-    func open(channels: Int, into toNetwork: CardToNetwork) throws(CardFailure)
+    /// Takes the sound from now on. If this side was open, it is closed first. `frames`: so many should come
+    /// at once, but it also works with others.
+    func open(channels: Int, frames: Int, into toNetwork: CardToNetwork) throws(CardFailure)
+    /// Gives this sound to the inputs of the card from now on.
+    func open(channels: Int, frames: Int, from fromNetwork: StreamInputs) throws(CardFailure)
     /// After that nothing more comes, except perhaps one last block.
-    func close()
+    func close(_ side: CardSide)
 
-    /// How many blocks have come so far. If that stands still, nothing works, whatever the system says.
-    var blocks: Int { get }
+    /// How many blocks have gone through so far. If that stands still, nothing works, whatever the system
+    /// says.
+    func blocks(_ side: CardSide) -> Int
 }
 
 public struct CardFailure: Error, Equatable, Sendable {
@@ -46,10 +59,13 @@ public struct CardState: Equatable, Sendable {
         /// What it says about itself. `nil`: nothing sensible.
         public var name: String?
         public var channels: Int?
+        /// It rises whenever the driver changes.
+        public var version: Int?
 
-        public init(name: String?, channels: Int?) {
+        public init(name: String?, channels: Int?, version: Int? = nil) {
             self.name = name
             self.channels = channels
+            self.version = version
         }
     }
 
@@ -60,17 +76,18 @@ public struct CardState: Equatable, Sendable {
     public var permission: Permission
     /// What was opened last is still open, and still the same. If not, but blocks come all the same, that
     /// counts more.
-    public var isIntact: Bool
-    /// Those that play into the card right now.
+    public var intact: Set<CardSide>
+    /// Those that use the card right now, to play or to record.
     public var programs: [Program]
 
     public init(
-        isInstalled: Bool, driver: Driver?, permission: Permission, isIntact: Bool, programs: [Program] = []
+        isInstalled: Bool, driver: Driver?, permission: Permission, intact: Set<CardSide> = [],
+        programs: [Program] = []
     ) {
         self.isInstalled = isInstalled
         self.driver = driver
         self.permission = permission
-        self.isIntact = isIntact
+        self.intact = intact
         self.programs = programs
     }
 }

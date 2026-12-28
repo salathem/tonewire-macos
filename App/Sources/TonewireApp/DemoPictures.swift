@@ -1,0 +1,139 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 The Tonewire authors
+
+#if DEMO
+import AppKit
+import SwiftUI
+import TonewireEngine
+
+/// Draws every page in a window that never comes onto the screen.
+enum DemoPictures {
+    /// The visible part of the smallest screen that a Mac with this system usually has, without the menu bar,
+    /// the Dock and the title of the window.
+    static let highestPage = 660.0
+
+    static func run(_ folder: URL) -> Never {
+        NSApplication.shared.setActivationPolicy(.prohibited)
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        typealias Stage = Demo.Stage
+        let everything = ["Monitor mix", "Choir", "Click", "Old recorder"]
+        let eight = everything + (1...4).map { "Extra \($0)" }
+        var pages: [(name: String, stage: Stage, showsMore: Bool)] = [
+            ("setup", Stage(.green, isSetUp: false), false),
+            ("setup-more", Stage(.green, isSetUp: false), true),
+            (
+                "setup-nothing-there",
+                Stage(.cardNotInstalled, isSetUp: false, isLost: true, interfaces: []), false
+            ),
+            ("login", Stage(.green, isSetUp: false), false),
+            ("change", Stage(.green, channels: 16, incoming: everything), true),
+            ("choice", Stage(.green, channels: 16, incoming: ["Monitor mix"]), false),
+            ("choice-by-hand", Stage(.green, channels: 4, incoming: ["Monitor mix"]), true),
+            ("choice-nothing", Stage(.noCable), false),
+            ("status-green-8", Stage(.green, channels: 8), false),
+            ("status-green-16-incoming", Stage(.green, channels: 16, incoming: everything), false),
+            ("status-green-64-incoming", Stage(.green, channels: 64, incoming: eight), false),
+            (
+                "status-listening",
+                Stage(.green, channels: 16, sends: false, incoming: ["Monitor mix", "Choir"]), false
+            ),
+            (
+                "status-listening-missing", Stage(.green, channels: 16, sends: false, incoming: everything),
+                false
+            ),
+            ("status-listening-nothing", Stage(.green, sends: false), false),
+        ]
+        // Some reasons only show when it is certain that they do not go away by themselves.
+        var isTooHigh = draw(pages, after: 6, folder)
+        pages = PretendedScene.allCases.map { ("status-\($0.rawValue)", Stage($0), false) }
+        if draw(pages, after: 23, folder) { isTooHigh = true }
+        draw(HStack(spacing: 12) {
+            ForEach([Light.green, .yellow, .orange(.preparing)], id: \.menuSymbol) {
+                Image(systemName: $0.menuSymbol).font(.system(size: 15))
+            }
+        }.padding(8), folder.appending(path: "menu-bar.png"), NSAppearance(named: .aqua))
+        if isTooHigh { print("A page does not fit on a small screen") }
+        exit(isTooHigh ? 1 : 0)
+    }
+
+    /// Only a few at a time: somebody may be using this computer for something else. `true`: one of them is too
+    /// high.
+    private static func draw(
+        _ pages: [(name: String, stage: Demo.Stage, showsMore: Bool)], after seconds: Double, _ folder: URL
+    ) -> Bool {
+        var isTooHigh = false
+        for first in stride(from: 0, to: pages.count, by: 8) {
+            let some = pages[first..<min(first + 8, pages.count)]
+            for page in some {
+                page.stage.model.engine.start()
+                if page.name.hasPrefix("choice") { page.stage.model.beginChoice() }
+            }
+            let end = Date.now.addingTimeInterval(seconds)
+            while Date.now < end {
+                RunLoop.main.run(until: .now.addingTimeInterval(0.1))
+                for page in some {
+                    page.stage.model.look(after: 0.1)
+                    Task { await page.stage.model.searchInterfaces() }
+                }
+            }
+            for page in some {
+                prepare(page.name, page.stage.model)
+                for appearance in [NSAppearance.Name.aqua, .darkAqua] {
+                    let view = RootView(model: page.stage.model, showsMore: page.showsMore)
+                    let shade = appearance == .aqua ? "light" : "dark"
+                    let height = draw(
+                        view, folder.appending(path: "\(page.name)-\(shade).png"),
+                        NSAppearance(named: appearance))
+                    guard appearance == .aqua else { continue }
+                    print("\(Int(height))\t\(page.name)")
+                    if height > highestPage { isTooHigh = true }
+                }
+                page.stage.model.engine.stop()
+            }
+        }
+        return isTooHigh
+    }
+
+    /// What somebody would have clicked before.
+    private static func prepare(_ name: String, _ model: AppModel) {
+        switch name {
+        case "login": model.finish()
+        case "change":
+            model.beginChange()
+            // With what the user learns before the card gets another name, and too few channels.
+            model.draft.name = "Hall"
+            model.draft.channels = 4
+        case "choice-by-hand": model.chooseByHand()
+        default: break
+        }
+    }
+
+    /// It says how high the page is.
+    @discardableResult
+    private static func draw(_ view: some View, _ file: URL, _ appearance: NSAppearance?) -> Double {
+        let hosting = NSHostingView(rootView: view)
+        let window = NSWindow(
+            contentRect: NSRect(origin: .zero, size: hosting.fittingSize), styleMask: [.titled],
+            backing: .buffered, defer: true)
+        window.appearance = appearance
+        window.contentView = hosting
+        RunLoop.main.run(until: .now.addingTimeInterval(0.2))
+        window.setContentSize(hosting.fittingSize)
+        hosting.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: .now.addingTimeInterval(0.1))
+        guard let picture = hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds) else { return 0 }
+        appearance?.performAsCurrentDrawingAppearance {
+            if let context = NSGraphicsContext(bitmapImageRep: picture) {
+                NSGraphicsContext.saveGraphicsState()
+                NSGraphicsContext.current = context
+                NSColor.windowBackgroundColor.setFill()
+                hosting.bounds.fill()
+                NSGraphicsContext.restoreGraphicsState()
+            }
+        }
+        hosting.cacheDisplay(in: hosting.bounds, to: picture)
+        try? picture.representation(using: .png, properties: [:])?.write(to: file)
+        return hosting.bounds.height
+    }
+}
+#endif

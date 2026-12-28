@@ -25,7 +25,7 @@ import TonewireTestSupport
             let setup = Setup.test(channels: channels, group: LoopbackNetwork.group(1), port: network.port)
             try folder.store.save(setup)
             card.change { $0.driver = CardState.Driver(name: setup.name, channels: channels) }
-            engine = Engine(folder.store, Worker.Parts(card: card, openOutlet: network.open))
+            engine = Engine(folder.store, network.parts(card))
             thread = CardThread(card, channels: channels)
         }
 
@@ -88,11 +88,14 @@ import TonewireTestSupport
         let (first, second) = (Set(one.timestamps), Set(two.timestamps))
         #expect(first.intersection(second).count > 800 && one.all.allSatisfy { $0.count == 12 + 48 * 8 * 3 })
         // It names the clock two seconds later.
-        #expect(until(15) { stage.engine.report.descriptions.allSatisfy { $0.contains("ts-refclk:ptp=") } })
+        #expect(
+            until(15) { stage.engine.report.descriptions.allSatisfy { $0.text.contains("ts-refclk:ptp=") } })
         let descriptions = stage.engine.report.descriptions
-        #expect(descriptions.count == 2 && descriptions[0].contains("s=Stage 1–8\r\n"))
-        #expect(descriptions[1].contains("c=IN IP4 \(LoopbackNetwork.group(2))/1"))
-        #expect(until { told.all.contains { String(decoding: $0, as: UTF8.self).contains(descriptions[1]) } })
+        #expect(descriptions.count == 2 && descriptions[0].text.contains("s=Stage 1–8\r\n"))
+        #expect(descriptions[1].text.contains("c=IN IP4 \(LoopbackNetwork.group(2))/1"))
+        #expect(
+            until { told.all.contains { String(decoding: $0, as: UTF8.self).contains(descriptions[1].text) } }
+        )
         let levels = stage.engine.takeLevels()
         #expect(
             levels.count == 16
@@ -127,7 +130,7 @@ import TonewireTestSupport
             }, "round \(round)")
             // Once with a message, once without, and once the whole audio system.
             if round == 2 { stage.card.restart() } else {
-                stage.card.change { ($0.isLoaded, $0.isBroken) = (false, true) }
+                stage.card.change { $0.restart() }
             }
             if round == 0 { stage.card.tell() }
             usleep(500_000)
@@ -204,7 +207,7 @@ import TonewireTestSupport
         #expect(one.count == 0 && stage.card.now.driver.name == "Hall")
         // Once, and never again, also not after a restart of the app.
         #expect(until { !stage.folder.store.hasNewName } && stage.card.now.names == 1)
-        #expect(stage.folder.store.load() == .setup(new))
+        #expect(stage.folder.store.load() == .found(new))
 
         new.name = " "
         #expect(throws: SetupStore.Failure.self) { try stage.engine.change(to: new) }
@@ -220,7 +223,7 @@ import TonewireTestSupport
         stage.card.change { $0.driver.name = "Tonewire" }
         let folder = TestFolder()
         try folder.write("broken")
-        let engine = Engine(folder.store, Worker.Parts(card: stage.card, openOutlet: stage.network.open))
+        let engine = Engine(folder.store, stage.network.parts(stage.card))
         defer { engine.stop() }
         #expect(engine.setup == nil && engine.hasLostSetup)
         engine.start()
@@ -230,8 +233,8 @@ import TonewireTestSupport
         // The card is only installed later. Its name is not forgotten, whoever is running then.
         stage.card.change { $0.isLoaded = false }
         try engine.change(to: setup)
-        #expect(folder.store.hasNewName && Engine(folder.store, Worker.Parts(
-            card: stage.card, openOutlet: stage.network.open)).setup == setup)
+        #expect(
+            folder.store.hasNewName && Engine(folder.store, stage.network.parts(stage.card)).setup == setup)
         stage.card.change { $0.isLoaded = true }
         #expect(until { engine.report.light == .green && one.count > 0 })
         #expect(until { !folder.store.hasNewName } && stage.card.now.driver.name == setup.name)

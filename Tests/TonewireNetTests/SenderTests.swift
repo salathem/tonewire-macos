@@ -544,16 +544,18 @@ extension LoopbackTests {
             speaker.sender.begin(.test(one, port, id: 1, name: "Übungsmix «Zoë» 2"), from: TestSource())
             speaker.sender.begin(
                 .test(two, port, id: 2, name: "Z", format: .l16, channels: 5), from: TestSource())
-            func stream(_ name: String, _ group: String, _ format: SampleFormat, _ channels: Int)
+            func stream(_ id: UInt64, _ name: String, _ group: String, _ format: SampleFormat, _ channels: Int)
                 -> AnnouncementList.Entry {
                 AnnouncementList.Entry(
                     stream: Announcement.Stream(
                         name: name, group: group, port: port, channels: channels, rate: 48_000, format: format,
                         payloadType: 98),
-                    source: Loopback.address, seenRecently: true)
+                    source: Loopback.address, seenRecently: true,
+                    identity: Announcement.Identity(
+                        session: OwnAnnouncement.session(for: id), origin: IPv4.text(Loopback.address)))
             }
-            let first = stream("Übungsmix «Zoë» 2", one, .l24, 2)
-            let second = stream("Z", two, .l16, 5)
+            let first = stream(1, "Übungsmix «Zoë» 2", one, .l24, 2)
+            let second = stream(2, "Z", two, .l16, 5)
             #expect(await until { Set(found.withLock { $0.streams.map(\.stream.name) }) == ["Z", first.stream.name] })
             #expect(found.withLock { $0.streams.contains(first) && $0.streams.contains(second) })
             // Whoever sends no longer listens there.

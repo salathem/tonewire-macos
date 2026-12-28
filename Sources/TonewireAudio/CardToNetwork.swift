@@ -98,6 +98,22 @@ public final class CardToNetwork: Sendable {
         set { bridge.minimumDelay = newValue }
     }
 
+    /// `true`: somebody has chosen `minimumDelay` himself, and wants exactly that, from 1 ms on. Nothing is
+    /// added in advance then. It only takes more if the blocks of both sides do not leave enough time, or
+    /// after sound was missing. Set it before the first block, and before `minimumDelay`.
+    public var isMinimumExact: Bool {
+        get { bridge.isMinimumExact }
+        set { bridge.isMinimumExact = newValue }
+    }
+
+    /// The card has stopped, and will begin again with blocks of another size. Then it measures anew how much
+    /// delay it needs. Otherwise it would go by the old ones.
+    public func startOver() { bridge.startOver() }
+
+    /// How much sound was left at least after a block was taken since somebody last asked, in nanoseconds. If
+    /// it gets near zero, a dropout is near too. 0: there was one. `nil`: nothing has been playing.
+    public func takeLeastReserve() -> Int64? { bridge.takeLeastReserve() }
+
     public var status: BufferStatus { bridge.status(at: HostClock.now) }
 
     /// The highest level that the card has given for this channel of a stream since somebody last asked. It is

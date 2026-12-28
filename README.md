@@ -1,14 +1,14 @@
 # Tonewire for macOS
 
-A sound card for the Mac that sends its sound over the network cable, for example to a mixing console. Set it up once, choose the card as the output for your sound, and it runs by itself.
+A sound card for the Mac that sends its sound over the network cable, and brings the sound of other devices back from there. Set it up once, choose the card in your programs, and it runs by itself.
 
-**Early version. It has never run with a real console, and only on one Mac.** So far it only sends, with 2, 4 or 8 channels. There is no download yet: build it yourself, or wait.
+**Early version.** It sends and receives with 2 to 64 channels at 48 kHz. Sending with 2 and 8 channels has run on one Mac, to a PC with Tonewire for Windows ([what was measured](https://github.com/salathem/tonewire/blob/main/IMPLEMENTATIONS.md)). Receiving, more than 8 channels and a real console: so far only in tests. There is no download yet: build it yourself, or wait.
 
 | Folder | What it is |
 |---|---|
 | `App` | The app: one page to set it up, and one light that says whether the sound goes out |
 | `Driver` | The sound card, an AudioServerPlugIn in C, 1 to 64 channels at 48 kHz |
-| `Sources/TonewireEngine` | Brings the sound of the card into the network, and tries again for ever if something is missing |
+| `Sources/TonewireEngine` | Brings the sound of the card into the network and the streams of others to the card, and tries again for ever if something is missing |
 | `Sources/TonewireCore`, `TonewireNet`, `TonewireAudio` | The library below. It works without the app and the driver |
 
 ```

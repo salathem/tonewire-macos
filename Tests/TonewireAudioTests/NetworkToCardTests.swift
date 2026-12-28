@@ -57,6 +57,50 @@ import TonewireTestSupport
         #expect(largestStep(bench.heard[0]) <= step)
     }
 
+    // MARK: - A delay that somebody has chosen
+
+    /// The shortest one, with short blocks that the card wants early, like a real one. The packets are later in
+    /// every round, and after five seconds twice as late. What it says about the reserve must be true: as long as
+    /// something was left, nobody has heard a gap.
+    @Test("At 3 ms there is no gap as long as a reserve is shown", arguments: [1, 2])
+    func reserveIsTrue(streams: Int) {
+        var random = SeededRandom(UInt64(streams))
+        var (whole, said) = (0, 0)
+        for step in 0..<16 {
+            let jitter = 0.001 + Double(step) * 0.1
+            let delays = (0..<997).map { _ in Double.random(in: 0...jitter, using: &random) }
+            func talker(_ number: Int) -> TestTalker {
+                TestTalker(ssrc: UInt32(number)).with {
+                    $0.delay = { 0.1 + delays[$0 * (2 * number + 1) % 997] * ($1 < 5 ? 1 : 2) }
+                }
+            }
+            let bench = NetworkBench(
+                Dictionary(uniqueKeysWithValues: (0..<streams).map { ($0, talker($0 + 1)) }), frames: 32)
+            bench.ahead = 2
+            (bench.card.isMinimumExact, bench.card.minimumDelay) = (true, 3_000_000)
+            bench.run(3)
+            #expect(bench.status.isPlaying && bench.delay >= 3)
+            if step == 0 { #expect(bench.delay == 3) }
+            _ = bench.card.takeLeastReserve()
+            bench.forget()
+            let dropouts = bench.status.dropouts
+            for _ in 0..<50 {
+                bench.run(0.1)
+                let reserve = bench.card.takeLeastReserve() ?? 0
+                guard reserve > 0, bench.network.status().late == 0 else {
+                    said += 1
+                    break
+                }
+                whole += 1
+                #expect(bench.status.dropouts == dropouts, "\(jitter) ms, \(reserve)")
+                let step = largestStep(bench.heard[0])
+                #expect(step <= undisturbedStep(440, level: 0.5) * 1.02, "\(jitter) ms")
+            }
+        }
+        print("3 ms with \(streams) streams: \(whole) tenths of a second without a gap, \(said) times it said so")
+        #expect(whole > 300 && said >= 3)
+    }
+
     // MARK: - Jams
 
     /// From second 5 on everything is `later` milliseconds late. After `length` seconds everything that is still

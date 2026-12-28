@@ -89,15 +89,17 @@ import TonewireTestSupport
         #expect(bench.receiver.talker(in: 0)! == (5, 97))
     }
 
-    /// A second talker sends in between all the time. It gets its turn only when the first one is gone.
-    @Test func anotherTalkerOnlyAfterSilence() {
+    /// A second talker sends in between all the time. It gets its turn only when the first one is gone. It
+    /// may also be the same device, which has another address now.
+    @Test(arguments: ["192.0.2.1", "192.0.2.77"]) func anotherTalkerOnlyAfterSilence(from source: String) {
         let bench = ReceiverBench(TestTalker(ssrc: 1, sound: numbers()), record: [0])
         bench.run(1.2)
         bench.forget()
         let second = TestTalker(ssrc: 2, sound: numbers(1))
         func deliver(_ range: Range<Int>) {
             for i in range {
-                bench.deliver(second.bytes(Int64(i) * 48, UInt16(truncatingIfNeeded: i)))
+                bench.deliver(
+                    second.bytes(Int64(i) * 48, UInt16(truncatingIfNeeded: i)), from: address(source))
                 bench.run(0.001)
             }
         }
@@ -106,6 +108,47 @@ import TonewireTestSupport
         bench.talkers[0]!.isOn = false
         deliver(1500..<3000)
         #expect(bench.state() == .playing && frame(in: bench.sound(0).last!, channel: 0, stream: 1) != -1)
+    }
+
+    /// Whoever wants to know whether an announcement fits the packets asks for this.
+    @Test("Of what cannot be played, the size of a frame is known", arguments: 1...8)
+    func sizeOfAFrame(channels: Int) throws {
+        for (format, size) in [(SampleFormat.l24, 3), (.l16, 2)] {
+            for frames in [6, 48] {
+                let talker = TestTalker(channels: channels, frames: frames, bits: size * 8)
+                let other = try #require(ExpectedStream(format: format, channels: channels % 8 + 1))
+                let bench = ReceiverBench(talker, expecting: other)
+                bench.run(0.1)
+                // Long before anybody knows what it is.
+                #expect(bench.state() == .searching && bench.status().bytesPerFrame == channels * size)
+                bench.run(2)
+                #expect(bench.state() == .otherChannels(channels) || format == .l16)
+                #expect(bench.status().bytesPerFrame == channels * size && bench.blocks.isEmpty)
+                bench.talkers[0]!.isOn = false
+                bench.run(1.5)
+                #expect(bench.status().bytesPerFrame == nil)
+            }
+        }
+        let bench = ReceiverBench(TestTalker(channels: channels))
+        bench.run(3)
+        #expect(bench.state() == .playing && bench.status().bytesPerFrame == nil)
+        // Every other packet is lost. Then the step from one to the next is twice as long, and says nothing.
+        let holes = ReceiverBench(
+            TestTalker(channels: channels).with { $0.delay = { packet, _ in packet % 2 == 0 ? 0.2 : nil } },
+            expecting: ExpectedStream(format: .l24, channels: channels % 8 + 1))
+        for _ in 0..<20 {
+            holes.run(0.1)
+            #expect(holes.status().bytesPerFrame == nil)
+        }
+        // Two talkers in turn: nothing regular.
+        let mixed = ReceiverBench(TestTalker(channels: channels), expecting: nil)
+        mixed.receiver.expect(ExpectedStream(format: .l24, channels: channels % 8 + 1), in: 0)
+        let second = TestTalker(channels: channels % 8 + 1, ssrc: 9)
+        for i in 0..<500 {
+            mixed.run(0.001)
+            mixed.deliver(second.bytes(Int64(i) * 48, UInt16(i)))
+            #expect(mixed.status().bytesPerFrame == nil || mixed.status().bytesPerFrame == 3 * channels)
+        }
     }
 
     /// A single wrong packet claims to be much further, and its sequence number and timestamp fit

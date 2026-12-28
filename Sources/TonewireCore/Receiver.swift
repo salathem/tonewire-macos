@@ -117,6 +117,7 @@ public final class Receiver {
             return
         }
         s.pointee.unusable = 0
+        if !s.pointee.isAccepted { s.pointee.measure(packet) }
         guard expected.allows(packet.payloadType, from: source) else {
             // Somebody else may still be the right one. But if there is only this one, say so.
             if !s.pointee.isAccepted, s.pointee.probe == nil {

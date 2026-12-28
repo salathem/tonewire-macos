@@ -35,6 +35,8 @@ final class Reception: Sendable {
         let hasOwnTime = Atomic(false)
         /// -1: there is none.
         let unannouncedPayloadType = Atomic(-1)
+        /// 0: nobody knows.
+        let bytesPerFrame = Atomic(0)
         let outages = Atomic(0)
         let lastOutage = Atomic<Int64>(0)
         let peak = Atomic<UInt32>(0)
@@ -57,15 +59,18 @@ final class Reception: Sendable {
             late.store(status.late, ordering: .relaxed)
             hasOwnTime.store(status.hasOwnTime, ordering: .relaxed)
             unannouncedPayloadType.store(status.unannouncedPayloadType.map { Int($0) } ?? -1, ordering: .relaxed)
+            bytesPerFrame.store(status.bytesPerFrame ?? 0, ordering: .relaxed)
             self.outages.store(outages.count, ordering: .relaxed)
             lastOutage.store(outages.last, ordering: .relaxed)
         }
 
         var status: StreamStatus {
-            StreamStatus(
+            let bytesPerFrame = bytesPerFrame.load(ordering: .relaxed)
+            return StreamStatus(
                 state: Reception.state(for: state.load(ordering: .relaxed)), lost: lost.load(ordering: .relaxed),
                 late: late.load(ordering: .relaxed), hasOwnTime: hasOwnTime.load(ordering: .relaxed),
-                unannouncedPayloadType: UInt8(exactly: unannouncedPayloadType.load(ordering: .relaxed)))
+                unannouncedPayloadType: UInt8(exactly: unannouncedPayloadType.load(ordering: .relaxed)),
+                bytesPerFrame: bytesPerFrame > 0 ? bytesPerFrame : nil)
         }
     }
 

@@ -3,22 +3,22 @@
 
 import Foundation
 
-/// Where the `Setup` is stored: one file that a person can read.
+/// Where the `Setup` and the `Incoming` streams are stored: files that a person can read.
 public struct SetupStore: Sendable {
-    public enum Stored: Equatable, Sendable {
+    public enum Stored<Content: Equatable & Sendable>: Equatable, Sendable {
         case nothing
-        /// There is a file, but nothing can be done with it. Somebody has to set it up again.
+        /// There is a file, but nothing can be done with it. Somebody has to begin anew.
         case unreadable
-        case setup(Setup)
+        case found(Content)
     }
 
     /// Something could not be written.
     public struct Failure: Error {}
 
+    private static let setup = "setup"
+    private static let received = "received"
+
     public let folder: URL
-    private var file: URL { folder.appending(path: "setup.json") }
-    /// The one before the last change.
-    private var previous: URL { folder.appending(path: "setup.previous.json") }
     private var version: URL { folder.appending(path: "announced") }
     private var newName: URL { folder.appending(path: "new-name") }
 
@@ -30,24 +30,32 @@ public struct SetupStore: Sendable {
             folder: .applicationSupportDirectory.appending(path: "Tonewire", directoryHint: .isDirectory))
     }
 
-    public func load() -> Stored {
+    public func load() -> Stored<Setup> { load(Self.setup) }
+    public func save(_ setup: Setup) throws(Failure) { try save(setup, Self.setup) }
+
+    func loadIncoming() -> Stored<Incoming> { load(Self.received) }
+    func save(_ incoming: Incoming) throws(Failure) { try save(incoming, Self.received) }
+
+    private func load<Content: Decodable>(_ name: String) -> Stored<Content> {
         do {
-            return .setup(try JSONDecoder().decode(Setup.self, from: try Data(contentsOf: file)))
+            let data = try Data(contentsOf: folder.appending(path: "\(name).json"))
+            return .found(try JSONDecoder().decode(Content.self, from: data))
         } catch CocoaError.fileReadNoSuchFile, CocoaError.fileNoSuchFile {
             return .nothing
         } catch { return .unreadable }
     }
 
     /// Whatever was there before, readable or not, stays beside it as a copy.
-    public func save(_ setup: Setup) throws(Failure) {
+    private func save(_ content: some Encodable, _ name: String) throws(Failure) {
+        let file = folder.appending(path: "\(name).json")
         do {
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-            let new = try encoder.encode(setup)
+            let new = try encoder.encode(content)
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             if let old = try? Data(contentsOf: file) {
                 if old == new { return }
-                try old.write(to: previous, options: .atomic)
+                try old.write(to: folder.appending(path: "\(name).previous.json"), options: .atomic)
             }
             // Either all of it or nothing, even if the power fails right now.
             try new.write(to: file, options: .atomic)

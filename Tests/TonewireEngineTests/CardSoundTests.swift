@@ -5,7 +5,7 @@ import CoreAudio
 import Darwin
 import Foundation
 import Testing
-import TonewireAudio
+@testable import TonewireAudio
 import TonewireCore
 import TonewireNet
 import TonewireTestSupport
@@ -51,10 +51,10 @@ private final class Blocks {
 }
 
 @Suite struct CardSoundTests {
-    private func new(_ channels: Int) -> (CardToNetwork, CardSound, CardSound.Blocks) {
+    private func new(_ channels: Int) -> (CardToNetwork, CardSound, BlockCounter) {
         let toNetwork = CardToNetwork(rate: 48_000, channels: channels)!
         for channel in 0..<channels { toNetwork.connect(channel, to: NetworkChannel(card: channel)!) }
-        let blocks = CardSound.Blocks()
+        let blocks = BlockCounter()
         return (toNetwork, CardSound(into: toNetwork, counting: blocks), blocks)
     }
 
@@ -81,6 +81,104 @@ private final class Blocks {
         let empty = Blocks([8], frames: 0)
         empty.give(to: sound)
         #expect(blocks.value == 0 && toNetwork.takePeak(of: NetworkChannel(card: 0)!) == 0)
+    }
+
+    /// 0.01 at the first input, 0.02 at the next one, and so on, all from the network. `alone`: these streams
+    /// have a buffer of their own.
+    private func playing(_ channels: Int, alone: Set<Int> = []) -> (StreamInputs, NetworkSound, BlockCounter)
+    {
+        let fromNetwork = StreamInputs(channels: channels)
+        let lanes = (0..<8).map { slot -> StreamInputs.Lane? in
+            let count = min(8, channels - slot * 8)
+            guard count > 0 else { return nil }
+            return StreamInputs.Lane(first: slot * 8, channels: count, delay: alone.contains(slot) ? 20 : nil)
+        }
+        #expect(fromNetwork.arrange(lanes, at: 0))
+        let blocks = BlockCounter()
+        return (fromNetwork, NetworkSound(from: fromNetwork, counting: blocks), blocks)
+    }
+
+    /// The network gives a block, and the card takes one, until it plays. Both of them have the same clock.
+    private func play(
+        _ fromNetwork: StreamInputs, _ sound: NetworkSound, _ card: Blocks, alone: Set<Int>,
+        _ count: Int = 300
+    ) {
+        let samples = UnsafeMutablePointer<Float>.allocate(capacity: 256)
+        defer { samples.deallocate() }
+        let length = Int64(256) * 1_000_000_000 / 48_000
+        // In artificial time, but all of it has just been.
+        let beginning = HostClock.now - Int64(count) * length - 100_000_000
+        for i in 0..<Int64(count) {
+            let time = beginning + i * length
+            func write(_ buffer: NetworkToCard, _ indices: Range<Int>) {
+                let ring = buffer.bridge.ring
+                guard ring.begin(frames: 256, time: time, now: time + length) else { return }
+                for index in indices {
+                    samples.update(repeating: Float(index + 1) / 100, count: 256)
+                    ring.write(index - indices.lowerBound, from: samples, stride: 1)
+                }
+                ring.end()
+            }
+            write(fromNetwork.together, 0..<64)
+            for slot in alone { write(fromNetwork.alone(slot), slot * 8..<slot * 8 + 8) }
+            card.time.mHostTime = HostClock.ticks(at: time + length)
+            sound.fill(card.list.unsafeMutablePointer, &card.time)
+        }
+    }
+
+    @Test(
+        "From the network every channel ends up in its place, whether the card has one buffer or many",
+        arguments: [
+            [8], [1, 1, 1, 1], [2, 6], [3, 0, 5], [64], [1], [32, 32],
+        ])
+    func placesFromTheNetwork(_ sizes: [Int]) {
+        for alone in [[], [0], [1, 6]] as [Set<Int>] {
+            let (fromNetwork, sound, blocks) = playing(sizes.reduce(0, +), alone: alone)
+            let card = Blocks(sizes)
+            play(fromNetwork, sound, card, alone: alone)
+            #expect(blocks.value == 300)
+            var first = 0
+            for (i, size) in sizes.enumerated() {
+                let samples = card.list[i].mData!.assumingMemoryBound(to: Float.self)
+                for channel in 0..<size {
+                    let last = samples[255 * size + channel]
+                    #expect(
+                        abs(last - Float(first + channel + 1) / 100) < 1e-4, "\(first + channel): \(last)")
+                }
+                first += size
+            }
+        }
+    }
+
+    @Test("Another card than expected gets silence, and never what was in its buffers before", arguments: [
+        [7], [9], [4, 5], [2, 2, 2],
+    ])
+    func silenceForAnotherCard(_ sizes: [Int]) {
+        let (fromNetwork, sound, blocks) = playing(8)
+        let card = Blocks(sizes)
+        play(fromNetwork, sound, card, alone: [], 3)
+        #expect(blocks.value == 0)
+        for buffer in card.list {
+            let samples = buffer.mData!.assumingMemoryBound(to: Float.self)
+            #expect((0..<Int(buffer.mDataByteSize) / 4).allSatisfy { samples[$0] == 0 })
+        }
+        // Nothing to fill at all.
+        for empty in [Blocks([]), Blocks([8], frames: 0)] {
+            withExtendedLifetime(empty) { sound.fill(empty.list.unsafeMutablePointer, &card.time) }
+        }
+        #expect(blocks.value == 0)
+    }
+
+    @Test("The thread of the audio system never allocates memory, in the other direction either", arguments: [
+        [2], [1, 1], [64],
+    ])
+    func allocatesNothingFromTheNetwork(_ sizes: [Int]) {
+        let (_, sound, blocks) = playing(sizes.reduce(0, +), alone: [0, 3])
+        let card = Blocks(sizes)
+        let count = AllocationCounter.count {
+            for _ in 0..<500 { sound.fill(card.list.unsafeMutablePointer, &card.time) }
+        }
+        #expect((count == 0 || hasThreadSanitizer) && blocks.value == 500)
     }
 
     @Test("The thread of the audio system never allocates memory", arguments: [[2], [1, 1], [64]])

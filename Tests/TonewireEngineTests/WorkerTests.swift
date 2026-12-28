@@ -30,7 +30,8 @@ import TonewireTestSupport
         #expect(bench.light == .orange(.checkingAddress) && bench.card.isOpen)
         #expect(bench.until { bench.light == .green }.map { $0 <= 12 } == true)
         #expect(bench.report.isSending && !bench.report.isSounding && bench.report.programs.isEmpty)
-        #expect(bench.report.descriptions.count == 1 && bench.report.descriptions[0].contains("s=Stage\r\n"))
+        #expect(
+            bench.report.descriptions.count == 1 && bench.report.descriptions[0].text.contains("s=Stage\r\n"))
         bench.run(3600)
         #expect(bench.lights.map(\.light) == [.orange(.checkingAddress), .green])
         let (card, network) = (bench.card.now, bench.network.now)
@@ -95,7 +96,7 @@ import TonewireTestSupport
         let bench = Bench()
         bench.run(20)
         for _ in 0..<5 {
-            bench.card.change { ($0.isLoaded, $0.isBroken) = (false, true) }
+            bench.card.change { $0.restart() }
             bench.card.tell()
             bench.run(away)
             bench.card.change { $0.isLoaded = true }
@@ -116,7 +117,9 @@ import TonewireTestSupport
         bench.card.change { $0.isLoaded = true }
         bench.card.tell()
         bench.run(1.5)
-        #expect(bench.card.now.openings == 2 && !bench.card.now.isBroken && bench.light == .green)
+        #expect(
+            bench.card.now.openings == 2 && !bench.card.now.broken.contains(.toNetwork)
+                && bench.light == .green)
     }
 
     @Test("Somebody says that the card is broken, but it gives sound. Then nobody touches it")
@@ -195,7 +198,9 @@ import TonewireTestSupport
         bench.run(2)
         let card = bench.card.now
         #expect(card.driver == CardState.Driver(name: "Hall", channels: 8) && card.configurations == 1)
-        #expect(bench.card.isOpen && card.openedChannels == 8 && card.mistakes == 0 && !bench.mayRename)
+        #expect(
+            bench.card.isOpen && card.openedChannels[.toNetwork] == 8 && card.mistakes == 0
+                && !bench.mayRename)
         #expect(bench.report.cardName == "Hall")
         // Somebody else changes the channels.
         bench.card.change { $0.driver.channels = 2 }
@@ -294,7 +299,8 @@ import TonewireTestSupport
             #expect(bench.until(16) { bench.light == .green } != nil)
             let card = bench.card.now
             #expect(
-                card.openedChannels == channels && card.driver.name == "New \(channels)" && card.mistakes == 0
+                card.openedChannels[.toNetwork] == channels && card.driver.name == "New \(channels)"
+                    && card.mistakes == 0
             )
             #expect(bench.report.descriptions.count == (channels + 7) / 8)
         }
@@ -342,7 +348,7 @@ import TonewireTestSupport
         for _ in 0..<60 {
             for _ in 0..<Int.random(in: 1...5, using: &random) {
                 switch Int.random(in: 0..<12, using: &random) {
-                case 0: bench.card.change { ($0.isLoaded, $0.isBroken) = (false, true) }
+                case 0: bench.card.change { $0.restart() }
                 case 1: bench.card.restart()
                 case 2: bench.card.change { $0.failure = 5 }
                 case 3: bench.card.change { $0.isMute = true }

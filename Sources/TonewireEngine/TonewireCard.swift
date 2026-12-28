@@ -14,11 +14,10 @@ public final class TonewireCard: SoundCard {
     static let back = "org.tonewire.back"
     private static let bundle = "/Library/Audio/Plug-Ins/HAL/Tonewire.driver"
     /// What only our driver has: `tcfg` is a dictionary with `name` and `channels`, `tcli` a list of
-    /// programs. The back answers for the whole driver.
+    /// programs, and `tver` its version as a text. The back answers for the whole driver.
     private static let config: AudioObjectPropertySelector = 0x7463_6667
     private static let clients: AudioObjectPropertySelector = 0x7463_6C69
-    /// About 5 ms. Smaller blocks would be a little faster, but a busy computer drops them sooner.
-    private static let usualFrames: UInt32 = 256
+    private static let version: AudioObjectPropertySelector = 0x7476_6572
 
     /// What macOS lets us do. Only a test has another one, because otherwise macOS would ask the user.
     struct Access: Sendable {
@@ -57,18 +56,20 @@ public final class TonewireCard: SoundCard {
 
     private let access: Access
     // Data races: only the one thread that uses the card touches these three, see `SoundCard`.
-    private nonisolated(unsafe) var opened: Opened?
+    private nonisolated(unsafe) var opened: [CardSide: Opened] = [:]
     private nonisolated(unsafe) var attention = Attention()
     private nonisolated(unsafe) var changed: @Sendable () -> Void = {}
     /// According to Apple nothing from before is valid then, not even a listener.
     private let wasRestarted = Flag()
-    private let counter = CardSound.Blocks()
+    private let toNetwork = BlockCounter()
+    private let fromNetwork = BlockCounter()
     private let queue = DispatchQueue(label: "org.tonewire.card")
 
     public convenience init() { self.init(.microphone) }
     init(_ access: Access) { self.access = access }
 
-    public var blocks: Int { counter.value }
+    public func blocks(_ side: CardSide) -> Int { counter(side).value }
+    private func counter(_ side: CardSide) -> BlockCounter { side == .toNetwork ? toNetwork : fromNetwork }
 
     /// The back is hidden, so it is in no list. But whoever knows its UID finds it.
     private static func find() -> AudioObject? {
@@ -81,7 +82,7 @@ public final class TonewireCard: SoundCard {
 
     public func look() -> CardState {
         if wasRestarted.take() {
-            opened?.isBroken = true
+            for side in CardSide.allCases { opened[side]?.isBroken = true }
             listen(to: nil)
             attention.system.forEach { $0.end() }
             attention.system = []
@@ -91,7 +92,7 @@ public final class TonewireCard: SoundCard {
         return CardState(
             isInstalled: device != nil || FileManager.default.fileExists(atPath: Self.bundle),
             driver: device.map(Self.driver), permission: access.permission(),
-            isIntact: opened.map { Self.isIntact($0, device) } ?? false,
+            intact: Set(opened.filter { Self.isIntact($0.value, $0.key, device) }.keys),
             programs: device.map(Self.programs) ?? [])
     }
 
@@ -100,7 +101,8 @@ public final class TonewireCard: SoundCard {
         let config = device.thing(config) as? [String: Any]
         return CardState.Driver(
             name: config?["name"] as? String,
-            channels: config?["channels"] as? Int ?? device.channels(kAudioObjectPropertyScopeInput))
+            channels: config?["channels"] as? Int ?? device.channels(kAudioObjectPropertyScopeInput),
+            version: (device.thing(version) as? String).flatMap { Int($0) })
     }
 
     /// Only those at the card. Whoever is at the back, like this program, is not in the list.
@@ -112,10 +114,15 @@ public final class TonewireCard: SoundCard {
         }.sorted { $0.process < $1.process }
     }
 
-    private static func isIntact(_ opened: Opened, _ device: AudioObject?) -> Bool {
+    private static func isIntact(_ opened: Opened, _ side: CardSide, _ device: AudioObject?) -> Bool {
         device == opened.device && !opened.isBroken
             && opened.device.value(kAudioDevicePropertyDeviceIsAlive) == 1
-            && opened.device.channels(kAudioObjectPropertyScopeInput) == opened.channels
+            && opened.device.channels(scope(side)) == opened.channels
+    }
+
+    /// As we see it from behind: what programs play comes in here.
+    private static func scope(_ side: CardSide) -> AudioObjectPropertyScope {
+        side == .toNetwork ? kAudioObjectPropertyScopeInput : kAudioObjectPropertyScopeOutput
     }
 
     /// The number of the device changes when the driver is loaded anew.
@@ -157,37 +164,54 @@ public final class TonewireCard: SoundCard {
         Self.find()?.set(Self.config, to: config as CFDictionary)
     }
 
-    public func open(channels: Int, into toNetwork: CardToNetwork) throws(CardFailure) {
-        close()
+    public func open(channels: Int, frames: Int, into toNetwork: CardToNetwork) throws(CardFailure) {
+        let sound = CardSound(into: toNetwork, counting: self.toNetwork)
+        try open(.toNetwork, channels, frames, toNetwork.rate) { _, input, time, _, _ in
+            sound.take(input, time)
+        }
+    }
+
+    public func open(
+        channels: Int, frames: Int, from fromNetwork: StreamInputs
+    ) throws(CardFailure) {
+        let sound = NetworkSound(from: fromNetwork, counting: self.fromNetwork)
+        try open(.fromNetwork, channels, frames, fromNetwork.rate) { _, _, _, output, time in
+            sound.fill(output, time)
+        }
+    }
+
+    /// The block runs right on the real-time thread. It holds on to everything it needs, so even a last call
+    /// that comes late does no harm.
+    private func open(
+        _ side: CardSide, _ channels: Int, _ frames: Int, _ rate: Double,
+        _ block: @escaping AudioDeviceIOBlock
+    ) throws(CardFailure) {
+        close(side)
         guard let device = Self.find() else { throw CardFailure(kAudioHardwareBadDeviceError) }
         // Our driver has only this rate and this format. If macOS says anything else, it is still changing.
-        let formats = device.formats(kAudioObjectPropertyScopeInput)
-        guard device.channels(kAudioObjectPropertyScopeInput) == channels,
-              device.value(kAudioDevicePropertyNominalSampleRate, as: Float64.self) == toNetwork.rate,
+        let formats = device.formats(Self.scope(side))
+        guard device.channels(Self.scope(side)) == channels,
+              device.value(kAudioDevicePropertyNominalSampleRate, as: Float64.self) == rate,
               !formats.isEmpty, formats.allSatisfy(Self.isReadable)
         else { throw CardFailure() }
 
         // Only for this program: macOS must never take a card for us alone.
         AudioObject.system.set(kAudioHardwarePropertyHogModeIsAllowed, to: UInt32(0))
         if let range = device.value(kAudioDevicePropertyBufferFrameSizeRange, as: AudioValueRange.self) {
-            let frames = min(max(Double(Self.usualFrames), range.mMinimum), range.mMaximum)
+            let frames = min(max(Double(frames), range.mMinimum), range.mMaximum)
             // If that does not work, it stays as it is. That only costs some delay.
             device.set(kAudioDevicePropertyBufferFrameSize, to: UInt32(frames))
         }
-        let sound = CardSound(into: toNetwork, counting: counter)
         var procedure: AudioDeviceIOProcID?
-        // Without a queue the block runs right on the real-time thread. It holds on to everything it needs,
-        // so even a last call that comes late does no harm.
-        let status = AudioDeviceCreateIOProcIDWithBlock(&procedure, device.id, nil) { _, input, time, _, _ in
-            sound.take(input, time)
-        }
+        let status = AudioDeviceCreateIOProcIDWithBlock(&procedure, device.id, nil, block)
         guard status == noErr, let procedure else { throw CardFailure(status) }
-        opened = Opened(device: device, procedure: procedure, channels: channels)
-        // If that does not work, silence goes into the back. Nobody hears a difference.
-        _ = device.switchOff(kAudioObjectPropertyScopeOutput, for: procedure)
+        opened[side] = Opened(device: device, procedure: procedure, channels: channels)
+        // Each of them only uses its own side. Whoever only gives sound must not take any either: otherwise
+        // macOS would ask the user for the microphone.
+        _ = device.switchOff(Self.scope(side == .toNetwork ? .fromNetwork : .toNetwork), for: procedure)
         let problem = AudioDeviceStart(device.id, procedure)
         guard problem == noErr else {
-            close()
+            close(side)
             throw CardFailure(problem)
         }
     }
@@ -198,11 +222,10 @@ public final class TonewireCard: SoundCard {
             && format.mFormatFlags & kAudioFormatFlagIsBigEndian == 0
     }
 
-    public func close() {
-        guard let opened else { return }
-        self.opened = nil
+    public func close(_ side: CardSide) {
+        guard let old = opened.removeValue(forKey: side) else { return }
         // Both report an error if the device has already gone. Then there is nothing left to do.
-        _ = AudioDeviceStop(opened.device.id, opened.procedure)
-        _ = AudioDeviceDestroyIOProcID(opened.device.id, opened.procedure)
+        _ = AudioDeviceStop(old.device.id, old.procedure)
+        _ = AudioDeviceDestroyIOProcID(old.device.id, old.procedure)
     }
 }

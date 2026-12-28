@@ -11,79 +11,75 @@ import TonewireNet
 /// **It never gives up.** Every step looks at how everything is, not at what has happened. So it does not
 /// matter if a message gets lost: whatever is missing is tried again, soon at first, then every few seconds,
 /// for ever.
+///
+/// What goes out and what comes in share the card and its driver, and nothing else. If one of them begins
+/// anew, the other one plays on.
 final class Worker {
     /// What it works with. Only tests have others.
     struct Parts: Sendable {
         var card: any SoundCard
         var openOutlet: @Sendable (_ interface: String) -> any StreamOutlet
+        var openInlet: @Sendable (_ interface: String, _ fromNetwork: StreamInputs) -> any StreamInlet
+        var openSearch: @Sendable (_ interface: String) -> any StreamSearch
         /// Whether sound really goes from the card to the sender at this time.
         var flows: @Sendable (CardToNetwork, Int64) -> Bool = { toNetwork, _ in toNetwork.status.isPlaying }
+        /// What is shown as the delay of a stream, in nanoseconds: what was measured, not what somebody
+        /// wants. Where no sound really flows, nothing can be measured.
+        var delay: @Sendable (_ measured: Int64?, _ wanted: Int64) -> Int64? = { measured, _ in measured }
+        /// The oldest driver that has everything we need.
+        var neededDriver = 1
     }
 
-    /// All that belongs to one setup. If anything in it changes, everything begins anew.
-    final class Job {
-        let setup: Setup
-        let streams: [OwnStream]
-        let toNetwork: CardToNetwork
-        let meter: LevelMeter
-        let outlet: any StreamOutlet
-
-        init(_ setup: Setup, lastVersion: UInt64, _ parts: Parts) {
-            self.setup = setup
-            streams = setup.streams(lastVersion: lastVersion)
-            // A setup that is not valid never comes here, and these numbers always work.
-            toNetwork = CardToNetwork(rate: Double(FrameTime.rate), channels: setup.channels)!
-            toNetwork.minimumDelay = Worker.minimumDelay
-            for channel in 0..<setup.channels {
-                toNetwork.connect(channel, to: NetworkChannel(card: channel)!)
-            }
-            meter = LevelMeter(toNetwork)
-            outlet = parts.openOutlet(setup.interface)
-            // At once, and whether there is sound or not: whoever listens at the other end should always find
-            // them.
-            for (slot, stream) in streams.enumerated() {
-                outlet.begin(stream, from: toNetwork.source(for: slot)!)
-            }
-        }
+    /// What somebody wants.
+    struct Wish {
+        /// `nil`: nothing at all.
+        var setup: Setup?
+        var incoming = Incoming()
+        /// Somebody has just set it up, so the card may go away for a moment to get its name.
+        var mayRename = false
     }
 
-    /// Nobody plays an instrument to what comes out here. So a little more delay is worth fewer dropouts.
-    static let minimumDelay = 10 * FrameTime.millisecond
+    /// Who wants to know what the worker finds out.
+    struct Listeners {
+        /// The highest version that was ever announced.
+        var announced: (UInt64) -> Void = { _ in }
+        /// The card has this name now.
+        var named: (String) -> Void = { _ in }
+        /// The devices describe these streams in another way now.
+        var followed: (_ old: IncomingStream, _ new: IncomingStream) -> Void = { _, _ in }
+    }
+
     /// If the audio system does not load the driver for so long after a start, it will not do it by itself.
     static let driverPatience = 20 * FrameTime.second
-    /// The card must bring a block at least that often.
-    static let blockPatience = 2 * FrameTime.second
     /// A short disturbance that heals by itself is not worth an alarm.
     static let calmFor = 2 * FrameTime.second
     /// If the clock is often back at once, nobody notices anything, see `StreamSender`.
     static let clockPatience = 10 * FrameTime.second
-    /// If something is stuck for so long that should heal by itself, everything begins anew.
+    /// If something is stuck for so long that should heal by itself, it begins anew.
     static let stuckPatience = 60 * FrameTime.second
     private static let lookAgainAfter = FrameTime.second
     private static let soundsFor = 2 * FrameTime.second
     /// About -70 dB. Below that nobody hears anything.
     private static let silence: Float = 0.0003
-    /// So many attempts may fail before somebody is told.
-    private static let harmlessFailures = 4
 
     private let parts: Parts
     private var card: any SoundCard { parts.card }
-    /// The highest version that was ever announced, and who wants to know when it rises.
     private var lastVersion: UInt64
-    private let remember: (UInt64) -> Void
-    /// The card has the name of the setup now.
-    private let named: (String) -> Void
+    private let listeners: Listeners
 
-    private(set) var job: Job?
-    private var state = CardState(isInstalled: true, driver: nil, permission: .granted, isIntact: false)
+    private(set) var setup: Setup?
+    /// `nil`: it should only listen.
+    private(set) var sending: Sending?
+    private(set) var listening: Listening?
+
+    private var state = CardState(isInstalled: true, driver: nil, permission: .granted)
     private var looked: Int64?
+    private var toNetwork = CardLine(.toNetwork)
+    private var fromNetwork = CardLine(.fromNetwork)
+    /// So many the card should give and take at once.
+    private var frames = 0
     private var hasAsked = false
-    private var isOpen = false
-    private var opening = Retry()
-    private var openingFailure = CardFailure()
     private var configuring = Retry()
-    private var blocks = 0
-    private var lastBlock: Int64 = 0
     private var withoutDriverSince: Int64?
     private var lostClockSince: Int64?
     private var stuckSince: Int64?
@@ -92,61 +88,64 @@ final class Worker {
     /// The last light that was not orange, and when.
     private var lastGood: (light: Light, time: Int64)?
 
-    init(
-        _ parts: Parts, lastVersion: UInt64 = 0, remember: @escaping (UInt64) -> Void = { _ in },
-        named: @escaping (String) -> Void = { _ in }
-    ) {
+    init(_ parts: Parts, lastVersion: UInt64 = 0, _ listeners: Listeners = Listeners()) {
         self.parts = parts
         self.lastVersion = lastVersion
-        self.remember = remember
-        self.named = named
+        self.listeners = listeners
     }
 
     /// - Parameters:
     ///   - now: On the `HostClock`.
     ///   - asleep: How long the computer has been asleep so far since it was switched on.
-    ///   - setup: What should be. `nil`: nothing.
-    ///   - mayRename: Somebody has just set it up, so the card may go away for a moment to get its name.
     ///   - hasNews: Something may have changed at the card.
-    func step(
-        at now: Int64, asleep: Int64 = 0, setup: Setup?, mayRename: Bool = false, hasNews: Bool = false
-    ) -> Report {
-        if setup != job?.setup { begin(setup) }
+    func step(at now: Int64, asleep: Int64 = 0, _ wish: Wish, hasNews: Bool = false) -> Report {
+        if wish.setup != setup { begin(wish.setup) }
+        if let setup, let listening {
+            listening.listen(to: wish.incoming, setup, at: now)
+            adjustCard(setup, wish.incoming)
+        }
         if asleep - (self.asleep ?? asleep) > FrameTime.second { wakeUp(at: now) }
         self.asleep = asleep
         if hasNews {
-            opening.hurry()
+            toNetwork.hurry()
+            fromNetwork.hurry()
             configuring.hurry()
         }
-        if hasNews || looked.map({ now - $0 >= Self.lookAgainAfter }) ?? true {
+        let looks = hasNews || opensNow(at: now) || looked.map { now - $0 >= Self.lookAgainAfter } ?? true
+        if looks {
             looked = now
             state = card.look()
         }
-        guard let job else {
-            return describeCard(Report(light: .orange(.notSetUp)))
-        }
-        let cardReason = tendCard(job, mayRename, at: now)
-        let statuses = job.outlet.status
-        let all = job.streams.map { statuses[$0.id] }
-        noteVersions(all)
-        // The card first: without it nothing helps.
-        let reasons = [cardReason] + all.map(Self.reason)
-        let reason = reasons.compactMap(\.self).first { !$0.isWaiting } ?? reasons.compactMap(\.self).first
-            ?? (parts.flows(job.toNetwork, now) ? nil : .preparing)
-        renewIfStuck(job, all, reason, at: now)
+        guard let setup, let listening else { return describeCard(Report(light: .orange(.notSetUp))) }
 
-        var report = describeCard(Report(light: light(all, reason, at: now), setup: job.setup))
-        report.isSending = all.contains { $0?.state == .sending }
-        if job.meter.takeHighest() > Self.silence { lastSound = now }
-        report.isSounding = lastSound.map { now - $0 < Self.soundsFor } ?? false
-        report.descriptions = all.compactMap { $0?.announcement?.sdp }
+        let reason = prepareCard(setup, wish.mayRename, at: now)
+        var report = describeCard(Report(light: .green, setup: setup))
+        report.incoming = listening.reports(card: playIncoming(listening, reason, at: now), at: now)
+        if looks { listening.follow(at: now, listeners.followed) }
+        if let sending {
+            send(sending, setup, reason ?? takeSound(sending, at: now), &report, at: now)
+        } else {
+            report.light = light(first([reason] + Self.reasons(report.incoming)), .green, at: now)
+        }
+        if report.isCardOutdated, case .orange(.cardFails) = report.light {
+            report.light = .orange(.cardOutdated)
+        }
         return report
+    }
+
+    /// What it saw a second ago is not good enough for that: the card may have other channels by now, or the
+    /// microphone may be forbidden.
+    private func opensNow(at now: Int64) -> Bool {
+        guard state.driver != nil else { return false }
+        return sending != nil && state.permission == .granted && toNetwork.opensNow(at: now)
+            || listening?.isNeeded == true && fromNetwork.opensNow(at: now)
     }
 
     private func describeCard(_ report: Report) -> Report {
         var report = report
         report.hasCard = state.isInstalled
         report.cardName = state.driver?.name
+        report.isCardOutdated = state.driver?.version.map { $0 < parts.neededDriver } ?? false
         report.programs = state.programs
         return report
     }
@@ -154,49 +153,70 @@ final class Worker {
     /// Returns at once. The goodbye takes a little longer, see `StreamSender`.
     func stop() {
         closeCard()
-        job?.outlet.stop()
-        job = nil
+        sending?.outlet.stop()
+        listening?.stop()
+        (sending, listening, setup) = (nil, nil, nil)
     }
 
     // MARK: - Beginning anew
 
-    private func begin(_ setup: Setup?) {
-        stop()
-        (opening, configuring, hasAsked) = (Retry(), Retry(), false)
-        (withoutDriverSince, lostClockSince, stuckSince, lastSound, lastGood) = (nil, nil, nil, nil, nil)
+    private func begin(_ new: Setup?) {
+        if let new, setup?.isSameWork(as: new) == true { return adjust(to: new) }
+        // What comes in can play on if neither the card nor the cable is another one.
+        let staysOnCard = new?.channels == setup?.channels
+        if !staysOnCard { closeCard() }
+        if !staysOnCard || new?.interface != setup?.interface {
+            fromNetwork.close(card)
+            listening?.stop()
+            listening = new.map { Listening($0, parts) }
+        }
+        setup = new
+        (hasAsked, looked, withoutDriverSince, lastSound) = (false, nil, nil, nil)
+        configuring.startOver()
+        beginSending()
+    }
+
+    /// Only the delay is another one. The streams go on, and nobody has to listen for twelve seconds.
+    private func adjust(to new: Setup) {
+        setup = new
+        sending?.setDelay(new.sendDelay)
+    }
+
+    /// With other blocks both sides have to be opened anew. That is a pause of a moment.
+    private func adjustCard(_ setup: Setup, _ incoming: Incoming) {
+        let receiving = [setup.receiveDelay] + incoming.streams.compactMap(\.delay)
+        let new = SoundDelay.cardFrames(sending: setup.sendDelay, receiving: receiving)
+        guard new != frames else { return }
+        frames = new
+        // Something else may have changed too since it last looked.
         looked = nil
-        job = setup.map { Job($0, lastVersion: lastVersion, parts) }
+        closeCard()
+        sending?.toNetwork.startOver()
+        listening?.fromNetwork.startOver()
+        toNetwork.startOver()
+        fromNetwork.startOver()
     }
 
-    /// Usually both the card and the network go on by themselves. If not, the usual patience is enough.
+    private func beginSending() {
+        toNetwork.close(card)
+        toNetwork.startOver()
+        sending?.outlet.stop()
+        (lostClockSince, stuckSince, lastGood) = (nil, nil, nil)
+        sending = setup.flatMap { $0.sends ? Sending($0, lastVersion: lastVersion, parts.openOutlet) : nil }
+    }
+
+    /// Usually everything goes on by itself.
     private func wakeUp(at now: Int64) {
-        job?.outlet.wakeUp()
-        (lastBlock, looked) = (now, nil)
-        opening.hurry()
-    }
-
-    /// Whatever can heal by itself has done so by then.
-    private func renewIfStuck(_ job: Job, _ all: [SendingStatus?], _ reason: Reason?, at now: Int64) {
-        let isStuck = switch reason {
-        case .preparing: true
-        case .network(.portTaken), .network(.system): true
-        default: all.contains(nil)
-        }
-        guard isStuck else {
-            stuckSince = nil
-            return
-        }
-        guard let since = stuckSince else {
-            stuckSince = now
-            return
-        }
-        if now - since >= Self.stuckPatience { begin(job.setup) }
+        sending?.outlet.wakeUp()
+        toNetwork.wakeUp(at: now)
+        fromNetwork.wakeUp(at: now)
+        looked = nil
     }
 
     // MARK: - The card
 
-    /// `nil`: it is open, and blocks come.
-    private func tendCard(_ job: Job, _ mayRename: Bool, at now: Int64) -> Reason? {
+    /// `nil`: the driver is there, and has the channels it should have.
+    private func prepareCard(_ setup: Setup, _ mayRename: Bool, at now: Int64) -> Reason? {
         guard let driver = state.driver else {
             closeCard()
             let since = withoutDriverSince ?? now
@@ -205,20 +225,7 @@ final class Worker {
             return now - since < Self.driverPatience ? .preparing : .cardNotLoaded
         }
         withoutDriverSince = nil
-        switch state.permission {
-        case .granted: break
-        case .denied:
-            closeCard()
-            return .microphoneDenied
-        case .undecided:
-            // As long as macOS asks, no call to the card would return.
-            closeCard()
-            if !hasAsked { card.askForPermission() }
-            hasAsked = true
-            return .microphoneQuestion
-        }
-        if let reason = configure(driver, job, mayRename, at: now) { return reason }
-        return keepOpen(job, at: now)
+        return configure(driver, setup, mayRename, at: now)
     }
 
     /// `nil`: the card has the channels it should have.
@@ -227,64 +234,96 @@ final class Worker {
     /// it, and macOS may take another one for its output. So that only happens when somebody has just set it
     /// up. A card with a wrong name works just as well.
     private func configure(
-        _ driver: CardState.Driver, _ job: Job, _ mayRename: Bool, at now: Int64
+        _ driver: CardState.Driver, _ setup: Setup, _ mayRename: Bool, at now: Int64
     ) -> Reason? {
-        let hasChannels = driver.channels == job.setup.channels
-        let hasName = driver.name == job.setup.name
-        if hasName, mayRename { named(job.setup.name) }
+        let hasChannels = driver.channels == setup.channels
+        let hasName = driver.name == setup.name
+        if hasName, mayRename { listeners.named(setup.name) }
         // If the driver refuses the name, that must not go on for ever either.
-        let renames = mayRename && !hasName && (!hasChannels || configuring.failures < Self.harmlessFailures)
+        let isPatient = configuring.failures < CardLine.harmlessFailures
+        let renames = mayRename && !hasName && (!hasChannels || isPatient)
         guard !hasChannels || renames else {
             if hasName || !mayRename { configuring.startOver() }
             return nil
         }
         if configuring.isDue(at: now) {
             if !hasChannels { closeCard() }
-            card.configure(name: renames ? job.setup.name : nil, channels: job.setup.channels)
+            card.configure(name: renames ? setup.name : nil, channels: setup.channels)
             configuring.failed(at: now)
             looked = nil
         }
         if hasChannels { return nil }
-        return configuring.failures > Self.harmlessFailures ? .cardFails(0) : .preparing
-    }
-
-    private func keepOpen(_ job: Job, at now: Int64) -> Reason? {
-        if isOpen {
-            let new = card.blocks
-            if new != blocks {
-                // Whatever anybody says about the card: it works.
-                (blocks, lastBlock) = (new, now)
-                opening.startOver()
-            } else if !state.isIntact {
-                closeCard()
-                opening.hurry()
-            } else if now - lastBlock >= Self.blockPatience {
-                closeCard()
-                openingFailure = CardFailure()
-                opening.failed(at: now)
-            }
-        }
-        if !isOpen, opening.isDue(at: now) {
-            do throws(CardFailure) {
-                blocks = card.blocks
-                try card.open(channels: job.setup.channels, into: job.toNetwork)
-                (isOpen, lastBlock) = (true, now)
-                state.isIntact = true
-            } catch {
-                openingFailure = error
-                opening.failed(at: now)
-            }
-        }
-        if isOpen, opening.failures == 0 { return nil }
-        return opening.failures > Self.harmlessFailures ? .cardFails(openingFailure.number) : .preparing
+        return configuring.failures > CardLine.harmlessFailures ? .cardFails(0) : .preparing
     }
 
     private func closeCard() {
-        if isOpen { card.close() }
-        isOpen = false
+        toNetwork.close(card)
+        fromNetwork.close(card)
     }
 
-    // MARK: - The network
+    /// `nil`: what programs play comes to us.
+    private func takeSound(_ sending: Sending, at now: Int64) -> Reason? {
+        switch state.permission {
+        case .granted: break
+        case .denied:
+            toNetwork.close(card)
+            return .microphoneDenied
+        case .undecided:
+            // As long as macOS asks, no call that takes sound from the card would return.
+            toNetwork.close(card)
+            if !hasAsked { card.askForPermission() }
+            hasAsked = true
+            return .microphoneQuestion
+        }
+        return keepOpen(&toNetwork, at: now) { [card, frames] () throws(CardFailure) in
+            try card.open(channels: sending.toNetwork.channels, frames: frames, into: sending.toNetwork)
+        }
+    }
+
+    /// `nil`: what comes from the network goes to the inputs of the card, or there is nothing.
+    private func playIncoming(_ listening: Listening, _ reason: Reason?, at now: Int64) -> Reason? {
+        // Whoever wants nothing from the network should not notice that there is this side.
+        guard reason == nil, listening.isNeeded else {
+            fromNetwork.close(card)
+            return reason
+        }
+        return keepOpen(&fromNetwork, at: now) { [card, frames] () throws(CardFailure) in
+            try card.open(channels: listening.channels, frames: frames, from: listening.fromNetwork)
+        }
+    }
+
+    private func keepOpen(
+        _ line: inout CardLine, at now: Int64, _ open: () throws(CardFailure) -> Void
+    ) -> Reason? {
+        let reason = line.keepOpen(card, isIntact: state.intact.contains(line.side), at: now, open)
+        // What the audio system said before that no longer counts.
+        if line.isOpen { state.intact.insert(line.side) }
+        return reason
+    }
+
+    // MARK: - What goes out
+
+    private func send(
+        _ sending: Sending, _ setup: Setup, _ cardReason: Reason?, _ report: inout Report, at now: Int64
+    ) {
+        let statuses = sending.outlet.status
+        let all = sending.streams.map { statuses[$0.id] }
+        noteVersions(all)
+        // The card first: without it nothing helps.
+        let reason = first([cardReason] + all.map(Self.reason))
+            ?? (parts.flows(sending.toNetwork, now) ? nil : .preparing)
+        report.light = light(reason, isInTime(all, at: now) ? .green : .yellow, at: now)
+        report.isSending = all.contains { $0?.state == .sending }
+        if report.isSending {
+            report.outgoingDelay = parts.delay(sending.delay, Int64(setup.sendDelay) * FrameTime.millisecond)
+        }
+        if sending.meter.takeHighest() > Self.silence { lastSound = now }
+        report.isSounding = lastSound.map { now - $0 < Self.soundsFor } ?? false
+        report.descriptions = all.enumerated().compactMap { slot, status in
+            status?.announcement.map { Report.Description(name: setup.streamName(slot), text: $0.sdp) }
+        }
+        renewIfStuck(all, reason, at: now)
+    }
 
     /// `nil`: this stream goes out.
     private static func reason(_ status: SendingStatus?) -> Reason? {
@@ -302,28 +341,69 @@ final class Worker {
         let highest = all.compactMap { $0?.announcement?.version }.max() ?? 0
         guard highest > lastVersion else { return }
         lastVersion = highest
-        remember(highest)
+        listeners.announced(highest)
     }
 
-    private func light(_ all: [SendingStatus?], _ reason: Reason?, at now: Int64) -> Light {
+    private func isInTime(_ all: [SendingStatus?], at now: Int64) -> Bool {
         let paces = all.map { $0?.pace }
         let isLost = paces.contains { if case .networkLost = $0 { true } else { false } }
         lostClockSince = isLost ? lostClockSince ?? now : nil
-        if let reason {
-            // Nobody can do anything about it, and it is probably over at once.
-            if reason == .preparing, let lastGood, now - lastGood.time < Self.calmFor {
-                return lastGood.light
-            }
-            return .orange(reason)
-        }
-        let isInTime = paces.allSatisfy { pace in
+        return paces.allSatisfy { pace in
             switch pace {
             case .network: true
             case .networkLost: now - (lostClockSince ?? now) < Self.clockPatience
             case .own, nil: false
             }
         }
-        lastGood = (isInTime ? .green : .yellow, now)
-        return isInTime ? .green : .yellow
+    }
+
+    /// Whatever can heal by itself has done so by then.
+    private func renewIfStuck(_ all: [SendingStatus?], _ reason: Reason?, at now: Int64) {
+        let isStuck = switch reason {
+        case .preparing: true
+        case .network(.portTaken), .network(.system): true
+        default: all.contains(nil)
+        }
+        guard isStuck else {
+            stuckSince = nil
+            return
+        }
+        let since = stuckSince ?? now
+        stuckSince = since
+        if now - since >= Self.stuckPatience { beginSending() }
+    }
+
+    // MARK: - The light
+
+    /// The first one that somebody can do something about, or the first one of all.
+    private func first(_ reasons: [Reason?]) -> Reason? {
+        let all = reasons.compactMap(\.self)
+        return all.first { !$0.isWaiting } ?? all.first
+    }
+
+    /// Why somebody who only listens hears nothing.
+    private static func reasons(_ incoming: [IncomingReport]) -> [Reason?] {
+        if incoming.isEmpty { return [.nothingChosen] }
+        return incoming.map { report in
+            switch report.state {
+            case .playing, .silent: nil
+            case .checking: .checkingStreams
+            case .network(let problem): .network(problem)
+            case .card(let reason): reason
+            default: .incoming(name: report.stream.name, report.state)
+            }
+        }
+    }
+
+    private func light(_ reason: Reason?, _ good: Light, at now: Int64) -> Light {
+        guard let reason else {
+            lastGood = (good, now)
+            return good
+        }
+        // Nobody can do anything about it, and it is probably over at once.
+        if [.preparing, .checkingStreams].contains(reason), let lastGood, now - lastGood.time < Self.calmFor {
+            return lastGood.light
+        }
+        return .orange(reason)
     }
 }

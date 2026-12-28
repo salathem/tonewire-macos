@@ -12,6 +12,27 @@ public struct AnnouncementList: Sendable {
         /// `false`: show it as "not seen recently". It may well be there: some talkers repeat
         /// themselves only every few minutes.
         public let seenRecently: Bool
+        /// Which stream it is, also after everything else has changed. `nil`: its announcement does not say.
+        public let identity: Announcement.Identity?
+        /// When it was announced last, in the time that `take` was given. It does not make two entries
+        /// different: otherwise the list would be a new one with every repetition.
+        public let heard: Int64
+
+        public static func == (one: Entry, other: Entry) -> Bool {
+            one.stream == other.stream && one.source == other.source && one.seenRecently == other.seenRecently
+                && one.identity == other.identity
+        }
+
+        public init(
+            stream: Announcement.Stream, source: UInt32, seenRecently: Bool,
+            identity: Announcement.Identity? = nil, heard: Int64 = 0
+        ) {
+            self.stream = stream
+            self.source = source
+            self.seenRecently = seenRecently
+            self.identity = identity
+            self.heard = heard
+        }
     }
 
     /// Talkers usually repeat themselves about every ten seconds.
@@ -23,6 +44,7 @@ public struct AnnouncementList: Sendable {
 
     private struct Heard {
         let source: UInt32
+        let identity: Announcement.Identity?
         var last: Int64
         var streams: [Announcement.Stream]
         /// The last few gaps between two announcements. The longest one counts: an announcement that
@@ -43,9 +65,12 @@ public struct AnnouncementList: Sendable {
         guard !new.isDeletion else { return remove(new.id, at: time) }
         if let known = heard[new.id], !known.isExpired(at: time) {
             let gaps = (known.gaps + [time - known.last]).suffix(4)
-            heard[new.id] = Heard(source: new.source, last: time, streams: new.streams, gaps: Array(gaps))
+            heard[new.id] = Heard(
+                source: new.source, identity: new.identity, last: time, streams: new.streams,
+                gaps: Array(gaps))
         } else if heard[new.id] != nil || makeRoom(at: time) {
-            heard[new.id] = Heard(source: new.source, last: time, streams: new.streams)
+            heard[new.id] = Heard(
+                source: new.source, identity: new.identity, last: time, streams: new.streams)
         }
     }
 
@@ -87,7 +112,9 @@ public struct AnnouncementList: Sendable {
         for (_, heard) in newestFirst {
             let isRecent = heard.isRecent(at: now)
             for stream in heard.streams where known.insert(stream.address).inserted {
-                let entry = Entry(stream: stream, source: heard.source, seenRecently: isRecent)
+                let entry = Entry(
+                    stream: stream, source: heard.source, seenRecently: isRecent, identity: heard.identity,
+                    heard: heard.last)
                 if isRecent { recent.append(entry) } else { older.append(entry) }
             }
         }

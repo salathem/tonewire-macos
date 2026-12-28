@@ -39,7 +39,9 @@ final class ClockBridge: Sendable {
     /// Larger blocks stay silent. Core Audio does not usually ask for more.
     static let frameLimit = 4096
     static let shortestMinimum = 3 * FrameTime.millisecond
-    static let longestMinimum = 100 * FrameTime.millisecond
+    /// Whoever wants an exact delay may have less.
+    static let shortestExactMinimum = FrameTime.millisecond
+    static let usualLongestMinimum = 100 * FrameTime.millisecond
     /// If the reader has not asked for anything for so long, it does not run.
     private static let restsAfter = FrameTime.second / 2
 
@@ -55,17 +57,30 @@ final class ClockBridge: Sendable {
     private nonisolated(unsafe) let fractions: UnsafeMutablePointer<Double>
 
     private let minimum = Atomic(ClockBridge.shortestMinimum)
+    let longestMinimum: Int64
+    private let isExact = Atomic(false)
+    private let startsOver = Atomic(false)
     private let dropouts = Atomic(0)
+    /// In nanoseconds, since somebody last asked. `max`: nothing has been playing.
+    private let least = Atomic(Int64.max)
     /// -1: nothing is playing.
     private let delay = Atomic<Int64>(-1)
     private let lastAsked = Atomic<Int64>(0)
 
     /// `nil`: a rate outside of `SoundRing.rates`, or less than 1 or more than 128 channels.
-    init?(from rate: Double, channels: Int, to readerRate: Double) {
+    ///
+    /// `longestMinimum`: nobody will ask for more. The longer it is, the more memory it needs.
+    init?(
+        from rate: Double, channels: Int, to readerRate: Double,
+        longestMinimum: Int64 = ClockBridge.usualLongestMinimum
+    ) {
         guard SoundRing.rates.contains(rate), SoundRing.rates.contains(readerRate) else { return nil }
         converter = Converter(from: rate, to: readerRate)
         let half = converter.half
-        guard let ring = SoundRing(rate: rate, channels: channels, margin: 2 * half) else { return nil }
+        guard let ring = SoundRing(
+            rate: rate, channels: channels, margin: 2 * half, longest: Double(longestMinimum) / 1e9)
+        else { return nil }
+        self.longestMinimum = longestMinimum
         self.ring = ring
         reader = .allocate(capacity: 1)
         reader.initialize(to: Reader(position: ReadingPosition(from: ring, to: readerRate, half: half)))
@@ -105,12 +120,14 @@ final class ClockBridge: Sendable {
         r.pointee.block += 1
         lastAsked.store(now, ordering: .relaxed)
         guard frames > 0, frames <= Self.frameLimit else { return }
+        if startsOver.exchange(false, ordering: .relaxed) { r.pointee.position.startOver() }
         r.pointee.found = r.pointee.position.advance(
             by: frames, at: time > 0 ? time : now, minimum: Double(minimum.load(ordering: .relaxed)) / 1e9,
-            through: ring, places, fractions)
+            isExact: isExact.load(ordering: .relaxed), through: ring, places, fractions)
         let isPlaying = r.pointee.position.phase == .playing
         delay.store(isPlaying ? Int64(r.pointee.position.delay * 1e9) : -1, ordering: .relaxed)
         dropouts.store(r.pointee.position.dropouts, ordering: .relaxed)
+        if let reserve = r.pointee.position.reserve { least.min(Int64(reserve * 1e9), ordering: .relaxed) }
     }
 
     /// Fills all frames of the block for one output, with silence if there is no sound. The same output may be read
@@ -167,8 +184,21 @@ final class ClockBridge: Sendable {
     var minimumDelay: Int64 {
         get { minimum.load(ordering: .relaxed) }
         set {
-            minimum.store(min(max(newValue, Self.shortestMinimum), Self.longestMinimum), ordering: .relaxed)
+            let shortest = isMinimumExact ? Self.shortestExactMinimum : Self.shortestMinimum
+            minimum.store(min(max(newValue, shortest), longestMinimum), ordering: .relaxed)
         }
+    }
+
+    var isMinimumExact: Bool {
+        get { isExact.load(ordering: .relaxed) }
+        set { isExact.store(newValue, ordering: .relaxed) }
+    }
+
+    func startOver() { startsOver.store(true, ordering: .relaxed) }
+
+    func takeLeastReserve() -> Int64? {
+        let least = least.exchange(.max, ordering: .relaxed)
+        return least == .max ? nil : least
     }
 
     func status(at now: Int64) -> BufferStatus {

@@ -183,7 +183,9 @@ import TonewireTestSupport
         let announcement = try #require(readAnnouncement(Sample.sap(Sample.sdp)))
         var list = AnnouncementList()
         func entry(seenRecently: Bool) -> AnnouncementList.Entry {
-            .init(stream: Sample.stream, source: address("192.0.2.1"), seenRecently: seenRecently)
+            .init(
+                stream: Sample.stream, source: address("192.0.2.1"), seenRecently: seenRecently,
+                identity: Announcement.Identity(session: 1, origin: "192.0.2.1"))
         }
         for round in 0..<20 as Range<Int64> {
             let time = round * 300 * FrameTime.second

@@ -19,6 +19,8 @@ final class NetworkBench {
     /// The delay after every block, if something was playing.
     private(set) var delays: [Double] = []
     private var block = 0
+    /// So many blocks before they are heard the card asks for them.
+    var ahead = 0
 
     /// - Parameters:
     ///   - connect: the channel of the network for every channel of the card, as slot · 8 + channel.
@@ -59,7 +61,7 @@ final class NetworkBench {
             network.run(time - network.second)
             let samples = UnsafeMutablePointer<Float>.allocate(capacity: frames)
             defer { samples.deallocate() }
-            let begin = network.beginning + Int64((time - length) * 1e9)
+            let begin = network.beginning + Int64((time + Double(ahead - 1) * length) * 1e9)
             card.render(frames: frames, at: begin, now: network.now) { channel in
                 // The one before has just been filled.
                 if channel > 0, channel <= heard.count { keep(samples, channel - 1) }

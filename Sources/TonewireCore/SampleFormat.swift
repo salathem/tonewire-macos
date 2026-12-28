@@ -10,6 +10,15 @@ public enum SampleFormat: Hashable, Sendable {
     /// Anything else, under the name its talker gives it. Stay silent on it.
     case other(String)
 
+    /// `nil`: nobody knows.
+    public var bytesPerSample: Int? {
+        switch self {
+        case .l24: 3
+        case .l16: 2
+        case .other: nil
+        }
+    }
+
     /// The name as it stands in a description. Upper and lower case mean the same there.
     public init(name: some StringProtocol) {
         self = switch name.uppercased() {

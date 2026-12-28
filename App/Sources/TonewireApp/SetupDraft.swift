@@ -11,6 +11,11 @@ struct SetupDraft: Equatable {
     var name: String
     var channels: Int
     var address: String
+    /// It should send nothing, and only listen.
+    var onlyListens: Bool
+    /// In milliseconds, see `SoundDelay`.
+    var sendDelay: Int
+    var receiveDelay: Int
     /// `nil`: the user still has to choose.
     var interface: WiredInterface.ID?
     private(set) var interfaces: [WiredInterface] = []
@@ -24,6 +29,9 @@ struct SetupDraft: Equatable {
         name = setup?.name ?? "Tonewire"
         channels = setup?.channels ?? 2
         address = IPv4.text(setup?.firstGroup ?? Setup.randomGroup())
+        onlyListens = setup?.sends == false
+        sendDelay = setup?.sendDelay ?? SoundDelay.usual
+        receiveDelay = setup?.receiveDelay ?? SoundDelay.usual
         interface = setup?.interface
         before = setup.map {
             WiredInterface(
@@ -51,7 +59,8 @@ struct SetupDraft: Equatable {
         let chosen = interfaces.first { $0.id == interface }
         return Setup(
             id: id, name: cleanName, channels: channels,
-            interface: interface ?? "", interfaceTitle: chosen?.title ?? "", firstGroup: group, port: port)
+            interface: interface ?? "", interfaceTitle: chosen?.title ?? "", firstGroup: group, port: port,
+            sends: !onlyListens, sendDelay: sendDelay, receiveDelay: receiveDelay)
     }
 
     /// `nil`: something is still missing or wrong.
@@ -59,8 +68,16 @@ struct SetupDraft: Equatable {
     var hasWrongAddress: Bool { raw.map { $0.problem == .address } ?? true }
     var hasUnusualAddress: Bool { !hasWrongAddress && raw?.hasUsualAddress == false }
 
-    /// Those the app offers, and the one there is, if somebody has written it into the file.
-    var sizes: [Int] {
-        Setup.offeredSizes.contains(channels) ? Setup.offeredSizes : Setup.offeredSizes + [channels]
-    }
+    /// 79 million bits per second. An older network has room for 100, and others need some of it too.
+    var needsFastNetwork: Bool { !onlyListens && channels >= 64 }
+}
+
+/// A stream that is not announced, as somebody enters it by hand.
+struct StreamDraft: Equatable {
+    var address = ""
+    var port = "\(Setup.usualPort)"
+    var channels = 2
+    var isL16 = false
+
+    var cleanAddress: String { address.filter { !$0.isWhitespace } }
 }

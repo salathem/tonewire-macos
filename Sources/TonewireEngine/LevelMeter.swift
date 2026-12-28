@@ -4,8 +4,8 @@
 import Synchronization
 import TonewireAudio
 
-/// The levels of all channels of the card. A `CardToNetwork` forgets a level as soon as somebody has asked
-/// for it, but here two want to know: the window, and the engine.
+/// The levels of all channels that go into the network. A `CardToNetwork` forgets a level as soon as somebody
+/// has asked for it, but here two want to know: the window, and the engine.
 final class LevelMeter: Sendable {
     private struct Levels {
         var shown: [Float]

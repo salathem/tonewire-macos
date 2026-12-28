@@ -76,14 +76,17 @@ final class SoundRing: Sendable {
     private let free = Atomic(0)
 
     /// `nil`: no such rate, or no such number of channels.
-    init?(rate: Double, channels: Int, margin: Int) {
+    ///
+    /// `longest`: the reader may be so many seconds behind.
+    init?(rate: Double, channels: Int, margin: Int, longest: Double = 0.1) {
         guard Self.rates.contains(rate), (1...Self.channelLimit).contains(channels) else { return nil }
         self.rate = rate
         self.channels = channels
         self.margin = margin
         fadeFrames = Int((0.005 * rate).rounded(.up))
         var size = 1 << 14
-        while Double(size) < 0.33 * rate { size *= 2 }
+        // Half of it is for the reader, and the writer needs some room in front of him.
+        while Double(size) < max(0.33, 2 * longest + 0.13) * rate { size *= 2 }
         self.size = size
         writer = .allocate(capacity: 1)
         writer.initialize(to: Writer())

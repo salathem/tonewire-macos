@@ -9,7 +9,12 @@ extension Engine {
     /// It does everything like the real one, but nothing it works with exists.
     public convenience init(store: SetupStore, card: PretendedCard, network: PretendedNetwork) {
         // Nobody there ever takes the sound, so it cannot be seen whether it goes through.
-        self.init(store, Worker.Parts(card: card, openOutlet: network.open) { _, _ in card.isOpen })
+        self.init(
+            store,
+            Worker.Parts(
+                card: card, openOutlet: network.open, openInlet: network.listen, openSearch: network.search,
+                flows: { _, _ in card.isOpen },
+                delay: { _, wanted in wanted }))
     }
 }
 
@@ -19,7 +24,28 @@ public enum PretendedScene: String, CaseIterable, Sendable {
     case cardNotInstalled, cardNotLoaded, microphoneQuestion, microphoneDenied, cardFails
     case noInterface, noCable, wiFi, networkNotPermitted, portTaken, networkFails, addressTaken
 
+    /// What others announce in every scene, and how it arrives.
+    static func announce(_ network: PretendedNetwork) {
+        network.announce("Monitor mix", "239.69.40.1")
+        network.announce("Choir", "239.69.40.2", channels: 8)
+        network.announce("Click", "239.69.40.3", channels: 1, arrives: .silent)
+        network.announce("Old recorder", "239.69.40.4", format: "L16", seenRecently: false, arrives: nil)
+        network.announce("Broadcast", "239.69.40.5", rate: 96_000)
+        network.announce("Large stage", "239.69.40.6", channels: 16)
+        for number in 1...4 { network.announce("Extra \(number)", "239.69.41.\(number)") }
+    }
+
+    /// As if somebody had clicked on it.
+    public static func choose(_ name: String, in engine: Engine, _ network: PretendedNetwork) {
+        guard let setup = engine.setup else { return }
+        let found = engine.incoming.choices(in: network.now.found, setup).first {
+            $0.entry.stream.name == name
+        }
+        if let found { try? engine.add(found) }
+    }
+
     public func begin(_ card: PretendedCard, _ network: PretendedNetwork) {
+        Self.announce(network)
         let problem: NetworkProblem? = switch self {
         case .noInterface: .noInterface
         case .noCable: .noAddress

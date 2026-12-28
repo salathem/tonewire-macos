@@ -5,27 +5,37 @@ import Darwin
 import Foundation
 import os
 import Synchronization
+import TonewireAudio
 import TonewireCore
 import TonewireNet
 
-/// Brings the sound of the card "Tonewire" into the network, from the moment it is set up, for ever.
+/// Brings the sound of the card "Tonewire" into the network, and streams from the network to its inputs, from
+/// the moment it is set up, for ever.
 ///
-/// There is no switch for sending. Whatever goes missing, be it the card, the cable, the address or the
-/// clock, it tries again until it is back. `report` says at any time how it is.
+/// Whatever goes missing, be it the card, the cable, the address, the clock or the device at the other end,
+/// it tries again until it is back. `report` says at any time how it is.
 ///
 /// It works on a thread of its own, because the audio system sometimes takes long to answer. A window never
 /// has to wait for it.
 public final class Engine: Sendable {
+    /// Why a stream was not taken.
+    public enum AddFailure: Error, Equatable {
+        case refused(Incoming.Refusal)
+        /// The file could not be written.
+        case notStored
+    }
+
     private struct Shared {
-        var setup: Setup?
+        var wish: Worker.Wish
         var report: Report
         /// When the step began that is still running. `nil`: none is.
         var began: Int64?
+        // What the worker uses right now. All of them may be asked from any thread.
         var meter: LevelMeter?
         var outlet: (any StreamOutlet)?
+        var search: (any StreamSearch)?
+        var inlet: (any StreamInlet)?
         var isRunning = false
-        /// The card should get the name of the setup, although that disturbs whoever is using it.
-        var mayRename: Bool
     }
 
     /// If one step takes longer, the audio system hangs.
@@ -38,31 +48,40 @@ public final class Engine: Sendable {
     private let store: SetupStore
     private let parts: Worker.Parts
     private let shared: Mutex<Shared>
+    /// Whoever changes the incoming streams holds it, from reading them until they are stored.
+    private let changing = Mutex(())
     private let hasNews = Atomic(false)
     private let isStopping = Atomic(false)
     private let alarm = DispatchSemaphore(value: 0)
     private let finished = DispatchSemaphore(value: 0)
     /// There was a setup, but nobody can read it.
     public let hasLostSetup: Bool
+    /// The same for the streams that somebody had chosen.
+    public let hasLostIncoming: Bool
 
     /// The real one. It opens no card and sends nothing until `start` is called, and until somebody has set
     /// it up.
     public convenience init(store: SetupStore = .usual) {
-        self.init(store, Worker.Parts(card: TonewireCard(), openOutlet: { NetworkOutlet(interface: $0) }))
+        self.init(
+            store,
+            Worker.Parts(
+                card: TonewireCard(), openOutlet: { NetworkOutlet(interface: $0) },
+                openInlet: { NetworkInlet(interface: $0, into: $1) },
+                openSearch: { NetworkSearch(interface: $0) }))
     }
 
     init(_ store: SetupStore, _ parts: Worker.Parts) {
         self.store = store
         self.parts = parts
-        let stored = store.load()
-        hasLostSetup = stored == .unreadable
-        var setup: Setup?
-        if case .setup(let it) = stored { setup = it }
-        shared = Mutex(
-            Shared(
-                setup: setup,
-                report: Report(light: .orange(setup == nil ? .notSetUp : .preparing), setup: setup),
-                mayRename: store.hasNewName))
+        let (setup, incoming) = (store.load(), store.loadIncoming())
+        hasLostSetup = setup == .unreadable
+        hasLostIncoming = incoming == .unreadable
+        var wish = Worker.Wish()
+        if case .found(let it) = setup { wish.setup = it }
+        if case .found(let it) = incoming { wish.incoming = it }
+        wish.mayRename = store.hasNewName
+        let light = Light.orange(wish.setup == nil ? .notSetUp : .preparing)
+        shared = Mutex(Shared(wish: wish, report: Report(light: light, setup: wish.setup)))
     }
 
     // MARK: - From any thread
@@ -92,33 +111,20 @@ public final class Engine: Sendable {
         }
     }
 
-    public var setup: Setup? { shared.withLock(\.setup) }
-
-    /// Stores it, and then uses it. With another name, the card goes away for half a second, and programs may
-    /// have to choose it again. So tell the user before, and who is using it: `report.programs`.
-    ///
-    /// The sound pauses until it has listened at the address again, about 13 seconds. If it is the same as
-    /// before, nothing happens at all.
-    public func change(to setup: Setup) throws(SetupStore.Failure) {
-        guard setup.problem == nil else { throw SetupStore.Failure() }
-        try store.save(setup)
-        let isNew = shared.withLock { content in
-            content.setup = setup
-            content.mayRename = content.report.cardName != setup.name
-            return content.mayRename
-        }
-        store.hasNewName = isNew
-        alarm.signal()
-    }
-
     public var report: Report {
         shared.withLock { content in
             var report = content.report
             // Perhaps the engine does not know the newest setup yet.
-            if report.setup != content.setup {
-                report = Report(light: .orange(.preparing), setup: content.setup)
-                report.hasCard = content.report.hasCard
-                (report.cardName, report.programs) = (content.report.cardName, content.report.programs)
+            if report.setup != content.wish.setup {
+                report.setup = content.wish.setup
+                report.light = .orange(content.wish.setup == nil ? .notSetUp : .preparing)
+                (report.isSending, report.descriptions) = (false, [])
+            }
+            // A stream that is gone from the list should also be gone from the window at once.
+            let slots = content.wish.incoming.streams
+            report.incoming = slots.map { stream in
+                report.incoming.first { $0.stream == stream }
+                    ?? IncomingReport(stream: stream, state: .checking)
             }
             if let began = content.began, HostClock.now - began > Self.hangsAfter {
                 report.light = .orange(.audioSystemHangs)
@@ -127,39 +133,125 @@ public final class Engine: Sendable {
         }
     }
 
-    /// The highest level of every channel since somebody last asked. 1 is full level. Only one may ask.
+    public var setup: Setup? { shared.withLock(\.wish.setup) }
+
+    /// Stores it, and then uses it. With another name, the card goes away for half a second, and programs may
+    /// have to choose it again. So tell the user before, and who is using it: `report.programs`.
+    ///
+    /// What goes out pauses until it has listened at the address again, about 13 seconds. What comes in only
+    /// pauses if the card gets other channels, or if it is another interface. Another delay costs only a
+    /// moment. If it is the same as before, nothing happens at all.
+    public func change(to setup: Setup) throws(SetupStore.Failure) {
+        guard setup.problem == nil else { throw SetupStore.Failure() }
+        try store.save(setup)
+        let isNew = shared.withLock { content in
+            content.wish.setup = setup
+            content.wish.mayRename = content.report.cardName != setup.name
+            return content.wish.mayRename
+        }
+        store.hasNewName = isNew
+        alarm.signal()
+    }
+
+    /// The highest level of every channel that programs play, since somebody last asked. 1 is full level.
+    /// Only one may ask.
     public func takeLevels() -> [Float] { shared.withLock(\.meter)?.takeAll() ?? [] }
+
+    // MARK: - What comes in
+
+    public var incoming: Incoming { shared.withLock(\.wish.incoming) }
+
+    /// Everything that is being announced in the network, and what could be done with it.
+    public var choices: [FoundStream] {
+        let (wish, search) = shared.withLock { ($0.wish, $0.search) }
+        guard let setup = wish.setup, let search else { return [] }
+        return wish.incoming.choices(in: search.report.streams, setup)
+    }
+
+    /// Why nothing can be found. `nil`: from our side everything is fine.
+    public var searchProblem: NetworkProblem? { shared.withLock(\.search)?.report.problem }
+
+    /// Takes it from now on. It lies on the next free inputs of the card.
+    public func add(_ found: FoundStream) throws(AddFailure) {
+        try changeIncoming { incoming, setup throws(Incoming.Refusal) in try incoming.add(found.entry, setup)
+        }
+    }
+
+    /// The same for one that is not announced. `format` must be right: otherwise nobody hears anything.
+    public func add(
+        _ name: String, group: String, port: UInt16, format: SampleFormat, channels: Int
+    ) throws(AddFailure) {
+        try changeIncoming { incoming, setup throws(Incoming.Refusal) in
+            try incoming.add(name, group: group, port: port, format: format, channels: channels, setup)
+        }
+    }
+
+    /// Its inputs are silent from now on, and free. All others stay where they are.
+    public func remove(_ slot: Int) throws(AddFailure) {
+        try changeIncoming { incoming, _ throws(Incoming.Refusal) in incoming.remove(slot) }
+    }
+
+    /// In milliseconds, see `SoundDelay`. `nil`: like all others. Only this stream pauses for a moment.
+    public func change(delay: Int?, of slot: Int) throws(AddFailure) {
+        try changeIncoming { incoming, _ throws(Incoming.Refusal) in incoming.change(delay: delay, of: slot) }
+    }
+
+    private func changeIncoming(
+        _ change: (inout Incoming, Setup) throws(Incoming.Refusal) -> Void
+    ) throws(AddFailure) {
+        // Outside of it, because a typed error does not get out of there.
+        var failure: AddFailure?
+        changing.withLock { _ in
+            var (incoming, setup) = shared.withLock { ($0.wish.incoming, $0.wish.setup) }
+            guard let setup else { return }
+            do throws(Incoming.Refusal) { try change(&incoming, setup) } catch {
+                failure = .refused(error)
+                return
+            }
+            do throws(SetupStore.Failure) { try store.save(incoming) } catch {
+                failure = .notStored
+                return
+            }
+            shared.withLock { $0.wish.incoming = incoming }
+        }
+        if let failure { throw failure }
+        alarm.signal()
+    }
+
+    /// By slot, the highest level of every channel since somebody last asked. Only one may ask.
+    public func takeIncomingLevels() -> [Int: [Float]] {
+        let (inlet, streams) = shared.withLock { ($0.inlet, $0.wish.incoming.streams) }
+        guard let inlet else { return [:] }
+        return Dictionary(uniqueKeysWithValues: streams.map { stream in
+            (stream.slot, (0..<stream.channels).map { channel in
+                NetworkChannel(slot: stream.slot, channel: channel).map(inlet.takePeak) ?? 0
+            })
+        })
+    }
 
     // MARK: - The thread
 
     private func run() {
-        let worker = Worker(
-            parts, lastVersion: store.lastVersion, remember: { [store] in store.lastVersion = $0 }
-        ) { name in
-            self.shared.withLock { content in
-                // Perhaps somebody has already chosen another one.
-                if content.setup?.name == name { content.mayRename = false }
-            }
-            self.store.hasNewName = self.shared.withLock(\.mayRename)
-        }
+        let worker = Worker(parts, lastVersion: store.lastVersion, listeners)
         parts.card.watch { [weak self] in
             self?.hasNews.store(true, ordering: .relaxed)
             self?.alarm.signal()
         }
         var light: Light?
         while !isStopping.load(ordering: .relaxed) {
-            let (setup, mayRename) = shared.withLock { content in
+            let wish = shared.withLock { content in
                 content.began = HostClock.now
-                return (content.setup, content.mayRename)
+                return content.wish
             }
             let hasNews = hasNews.exchange(false, ordering: .relaxed)
-            let report = worker.step(
-                at: HostClock.now, asleep: Self.asleep, setup: setup, mayRename: mayRename, hasNews: hasNews)
+            let report = worker.step(at: HostClock.now, asleep: Self.asleep, wish, hasNews: hasNews)
             shared.withLock { content in
                 content.began = nil
                 content.report = report
-                content.meter = worker.job?.meter
-                content.outlet = worker.job?.outlet
+                content.meter = worker.sending?.meter
+                content.outlet = worker.sending?.outlet
+                content.search = worker.listening?.search
+                content.inlet = worker.listening?.inlet
             }
             if report.light != light {
                 light = report.light
@@ -172,6 +264,24 @@ public final class Engine: Sendable {
         worker.stop()
         usleep(Self.goodbye)
         finished.signal()
+    }
+
+    /// What the worker finds out, and what has to be stored.
+    private var listeners: Worker.Listeners {
+        Worker.Listeners(
+            announced: { [store] in store.lastVersion = $0 },
+            named: { [self] name in
+                store.hasNewName = shared.withLock { content in
+                    // Perhaps somebody has already chosen another one.
+                    if content.wish.setup?.name == name { content.wish.mayRename = false }
+                    return content.wish.mayRename
+                }
+            },
+            followed: { [self] old, new in
+                // If nobody can store it, it is found again after the next start.
+                try? changeIncoming { incoming, _ throws(Incoming.Refusal) in incoming.replace(old, with: new)
+                }
+            })
     }
 
     /// The one clock goes on while the computer sleeps, the other one does not.

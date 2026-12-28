@@ -2,12 +2,13 @@
 // Copyright 2026 The Tonewire authors
 
 import SwiftUI
+import TonewireEngine
 
 /// The one window.
 struct RootView: View {
     static let width = 420.0
     @Bindable var model: AppModel
-    /// Only pictures begin with it open.
+    /// Only pictures begin with the hidden parts open.
     var showsMore = false
 
     var body: some View {
@@ -17,6 +18,7 @@ struct RootView: View {
                 SetupPage(model: model, isFirst: isFirst, showsMore: showsMore).id(isFirst)
             case .loginQuestion: LoginPage(model: model)
             case .status: StatusPage(model: model)
+            case .choice: ChoicePage(model: model, showsByHand: showsMore)
             }
         }
         .frame(width: Self.width)
@@ -25,6 +27,10 @@ struct RootView: View {
             Button(Words.changeButton.text) { model.beginChange() }
             Button(Words.cancel.text, role: .cancel) {}
         } message: { Text(Words.changeText.text) }
+        .alert(removal.map { Words.removeTitle.with($0.name) } ?? "", isPresented: showsRemoval) {
+            Button(Words.removeButton.text) { if let removal { model.remove(removal) } }
+            Button(Words.cancel.text, role: .cancel) {}
+        } message: { Text(Words.removeText.with(model.programs)) }
         .alert(Words.notSavedTitle.text, isPresented: shows(.notSaved)) {
             Button(Words.ok.text) {}
         } message: { Text(Words.notSavedText.text) }
@@ -36,6 +42,14 @@ struct RootView: View {
             Button(Words.openSystemSettings.text) { model.openLoginSettings() }
             Button(Words.cancel.text, role: .cancel) {}
         } message: { Text(Words.loginFailedText.text) }
+    }
+
+    private var removal: IncomingStream? {
+        if case .remove(let stream) = model.notice { stream } else { nil }
+    }
+
+    private var showsRemoval: Binding<Bool> {
+        Binding { removal != nil } set: { if !$0, removal != nil { model.notice = nil } }
     }
 
     private func shows(_ notice: AppModel.Notice) -> Binding<Bool> {

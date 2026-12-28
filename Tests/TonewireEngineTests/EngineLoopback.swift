@@ -3,6 +3,7 @@
 
 import Darwin
 import Synchronization
+import TonewireAudio
 import TonewireCore
 import TonewireTestSupport
 @testable import TonewireEngine
@@ -50,6 +51,40 @@ final class LoopbackNetwork: Sendable {
     func plugIn(_ address: UInt32 = address) { place.withLock { $0 = address } }
 
     // MARK: - For the engine
+
+    /// Everything an engine works with. Only the card does not exist.
+    func parts(_ card: PretendedCard) -> Worker.Parts {
+        Worker.Parts(card: card, openOutlet: open, openInlet: listen, openSearch: search)
+    }
+
+    @Sendable func listen(_: String, into fromNetwork: StreamInputs) -> any StreamInlet {
+        Self.mustBeLoopback()
+        let receiver = StreamReceiver(streams: []) { [self] streams in
+            Reception(interface: Self.name, streams: streams, sink: fromNetwork, look: look)
+        }
+        receiver.start()
+        return Inlet(receiver: receiver, fromNetwork: fromNetwork)
+    }
+
+    private struct Inlet: StreamInlet {
+        let receiver: StreamReceiver
+        let fromNetwork: StreamInputs
+        func want(_ streams: [WantedStream]) { receiver.want(streams) }
+        func stop() { receiver.stop() }
+        var status: [Int: ReceptionStatus] { receiver.status }
+        func takePeak(of channel: NetworkChannel) -> Float { fromNetwork.takePeak(of: channel) }
+    }
+
+    @Sendable func search(_: String) -> any StreamSearch {
+        Self.mustBeLoopback()
+        return NetworkSearch(StreamFinder(StreamFinder.Source(
+            interface: Self.name, port: announcementPort, look: look)))
+    }
+
+    @Sendable private func look(_: String) -> NetworkPlace? {
+        let interface = if_nametoindex(Self.name)
+        return place.withLock(\.self).map { NetworkPlace(interface: interface, address: $0) }
+    }
 
     /// The name of the interface does not matter: it always is the loopback.
     @Sendable func open(_: String) -> any StreamOutlet {
@@ -174,7 +209,7 @@ final class LoopbackNetwork: Sendable {
 
 /// Another program that writes down everything that goes to one group.
 final class Listener: Sendable {
-    private let everything = Mutex<[[UInt8]]>([])
+    private let everything = Mutex<[(arrival: Int64, bytes: [UInt8])]>([])
     private let isClosing = Atomic(false)
 
     init(_ group: UInt32, _ port: UInt16) {
@@ -189,9 +224,9 @@ final class Listener: Sendable {
             while !isClosing.load(ordering: .relaxed) {
                 var event = pollfd(fd: socket.descriptor, events: Int16(POLLIN), revents: 0)
                 guard poll(&event, 1, 50) > 0 else { continue }
-                if case .packet(let length, _, _) = socket.read(packet, details: details) {
+                if case .packet(let length, _, let arrival) = socket.read(packet, details: details) {
                     let bytes = [UInt8](packet[..<length])
-                    everything.withLock { $0.append(bytes) }
+                    everything.withLock { $0.append((arrival, bytes)) }
                 }
             }
             socket.close()
@@ -204,7 +239,8 @@ final class Listener: Sendable {
     func stop() { isClosing.store(true, ordering: .relaxed) }
     func forget() { everything.withLock { $0 = [] } }
     var count: Int { everything.withLock(\.count) }
-    var all: [[UInt8]] { everything.withLock { $0.map(\.self) } }
+    var all: [[UInt8]] { everything.withLock { $0.map(\.bytes) } }
+    var withTimes: [(arrival: Int64, bytes: [UInt8])] { everything.withLock { $0.map(\.self) } }
     var timestamps: [UInt32] {
         all.compactMap { bytes in bytes.withUnsafeBytes { RTPPacket($0)?.timestamp } }
     }
@@ -221,35 +257,144 @@ final class Listener: Sendable {
     }
 }
 
-/// A thread that behaves like the one of a card, with a clock 40 millionths too fast. Every channel has a
-/// value of its own.
+/// A thread that behaves like the one of a card, with a clock 40 millionths too fast. In every turn it gives
+/// a block that programs have played, and takes one that they will record. Its blocks are as long as somebody
+/// has asked for.
+///
+/// What it takes is heard one block later, like in Core Audio.
 final class CardThread: Sendable {
+    /// What programs play, as a function of the time.
+    typealias Sound = @Sendable (_ channel: Int, _ time: Int64) -> Float
     private let isClosing = Atomic(false)
+    /// The last sample of every input, as a bit pattern.
+    private let heard = InlineArray<64, Atomic<UInt32>> { _ in Atomic(0) }
+    /// So often an input was another one than expected since `startChecking`.
+    private let wrong = Atomic(0)
+    private let checked = Atomic(0)
+    private let isChecking = Atomic(false)
+    /// When the first input went up or down.
+    private let steps = Mutex<[Int64]>([])
+    private let expected: @Sendable (_ input: Int) -> Float
+    /// How far two samples of an input that follow each other were apart at most, and the loudest one, as bit
+    /// patterns.
+    private let step = Atomic<UInt32>(0), loud = Atomic<UInt32>(0)
 
     static func value(_ channel: Int) -> Double { Double(channel + 1) / 80 }
 
-    init(_ card: PretendedCard, channels: Int) {
+    init(
+        _ card: PretendedCard, channels: Int, playing sound: Sound? = nil,
+        expecting expected: @escaping @Sendable (_ input: Int) -> Float = { Float(CardThread.value($0)) }
+    ) {
+        self.expected = expected
         let error = startThread("Card of a test", isRealTime: true) { [self] in
-            let frames = 256
-            let samples = UnsafeMutablePointer<Float>.allocate(capacity: frames * channels)
+            let samples = UnsafeMutablePointer<Float>.allocate(capacity: 4096 * channels)
+            let inputs = UnsafeMutablePointer<Float>.allocate(capacity: 4096 * channels)
             defer { samples.deallocate() }
-            for i in 0..<frames * channels { samples[i] = Float(Self.value(i % channels)) }
+            defer { inputs.deallocate() }
+            let frame = 1e9 / (48_000 * (1 + 40e-6))
             let beginning = HostClock.now
-            let length = Double(frames) * 1e9 / (48_000 * (1 + 40e-6))
-            var block = 0.0
+            var position = 0.0
+            var wasHigh: Bool?
             while !isClosing.load(ordering: .relaxed) {
-                let time = beginning + Int64(block * length)
-                block += 1
-                mach_wait_until(HostClock.ticks(at: beginning + Int64(block * length)))
+                let frames = min(4096, card.blockSize)
+                let time = beginning + Int64(position * frame)
+                let length = Int64(Double(frames) * frame)
+                position += Double(frames)
+                for i in 0..<frames {
+                    let now = time + Int64(Double(i) * frame)
+                    for channel in 0..<channels {
+                        samples[i * channels + channel] = sound?(channel, now) ?? Float(Self.value(channel))
+                    }
+                }
+                mach_wait_until(HostClock.ticks(at: time + length))
                 card.give { toNetwork in
                     toNetwork.take(frames: frames, at: time) { channel in
                         channel < channels ? (UnsafePointer(samples + channel), channels) : nil
                     }
                 }
+                let later = time + 2 * length
+                var hasInputs = false
+                card.fill { fromNetwork in
+                    hasInputs = true
+                    fromNetwork.render(frames: frames, at: later) {
+                        ($0 < channels ? inputs + $0 : inputs, channels)
+                    }
+                }
+                if !hasInputs { inputs.update(repeating: 0, count: frames * channels) }
+                note(inputs, frames, channels, later, frame, &wasHigh)
             }
         }
         precondition(error == 0)
     }
 
+    private func note(
+        _ inputs: UnsafeMutablePointer<Float>, _ frames: Int, _ channels: Int, _ time: Int64, _ frame: Double,
+        _ wasHigh: inout Bool?
+    ) {
+        var (largest, loudest) = (Float(0), Float(0))
+        for channel in 0..<channels {
+            var last = Float(bitPattern: heard[channel].load(ordering: .relaxed))
+            for i in 0..<frames {
+                let value = inputs[i * channels + channel]
+                (largest, loudest) = (max(largest, abs(value - last)), max(loudest, abs(value)))
+                last = value
+            }
+            heard[channel].store(inputs[(frames - 1) * channels + channel].bitPattern, ordering: .relaxed)
+        }
+        // These patterns are in the same order as the numbers, because none of them is below zero.
+        step.max(largest.bitPattern, ordering: .relaxed)
+        loud.max(loudest.bitPattern, ordering: .relaxed)
+        for i in 0..<frames {
+            let value = inputs[i * channels]
+            guard value > 0.2 else {
+                wasHigh = nil
+                continue
+            }
+            let isHigh = value > 0.375
+            if let wasHigh, wasHigh != isHigh {
+                steps.withLock { $0.append(time + Int64(Double(i) * frame)) }
+            }
+            wasHigh = isHigh
+        }
+        guard isChecking.load(ordering: .relaxed) else { return }
+        var wrong = 0
+        for channel in 0..<channels {
+            for i in 0..<frames where abs(inputs[i * channels + channel] - expected(channel)) > 1e-4 {
+                wrong += 1
+            }
+        }
+        checked.add(frames, ordering: .relaxed)
+        if wrong > 0 { self.wrong.add(wrong, ordering: .relaxed) }
+    }
+
     func stop() { isClosing.store(true, ordering: .relaxed) }
+
+    /// What is at the inputs right now.
+    func inputs(_ count: Int) -> [Float] {
+        (0..<count).map { Float(bitPattern: heard[$0].load(ordering: .relaxed)) }
+    }
+
+    /// Looks at every single sample for so many seconds. `true`: all of them were as expected.
+    func isRight(for seconds: Double) -> Bool {
+        wrong.store(0, ordering: .relaxed)
+        checked.store(0, ordering: .relaxed)
+        isChecking.store(true, ordering: .relaxed)
+        usleep(UInt32(seconds * 1e6))
+        isChecking.store(false, ordering: .relaxed)
+        return wrong.load(ordering: .relaxed) == 0 && checked.load(ordering: .relaxed) > Int(seconds * 40_000)
+    }
+
+    var largestStep: Float { Float(bitPattern: step.load(ordering: .relaxed)) }
+    var loudest: Float { Float(bitPattern: loud.load(ordering: .relaxed)) }
+    func forgetSteps() {
+        step.store(0, ordering: .relaxed)
+        loud.store(0, ordering: .relaxed)
+    }
+
+    func takeSteps() -> [Int64] {
+        steps.withLock { steps in
+            defer { steps = [] }
+            return steps
+        }
+    }
 }

@@ -4,13 +4,15 @@
 
 # Checks what "swift test" cannot. Nothing is shown, no sound card is opened, nothing is installed or sent.
 #
-#   App/test.sh <folder>            both parts. It builds in the folder, and leaves the results there
+#   App/test.sh <folder>            all parts. It builds in the folder, and leaves the results there
 #   App/test.sh <folder> card       the engine and the driver, with an imitated Core Audio between them
+#   App/test.sh <folder> window     clicks through every page of the demo, in English and German, in a window
+#                                   that is never on the screen. No page may be too high for a small one
 #   App/test.sh <folder> programs   the demo as a program: who runs if it is started twice, and how it ends
 #
 # TONEWIRE_SCRATCH: see build.sh
 setopt pipefail
-[ -n "$1" ] && [[ "$2" == (|card|programs) ]] || { sed -n '5,13p' "$0"; exit 1; }
+[ -n "$1" ] && [[ "$2" == (|card|window|programs) ]] || { sed -n '5,15p' "$0"; exit 1; }
 mkdir -p "$1" || exit 1
 B=${1:A}
 PART=$2
@@ -37,11 +39,29 @@ card() {
     sandbox-exec -p "$cage" perl -e 'alarm shift; exec @ARGV' 120 "$program" "$B/Tonewire.driver" \
         || fail "The engine and the driver do not fit together"
 }
-[ "$PART" = programs ] || card
+[ -n "$PART" ] && [ "$PART" != card ] || card
 [ "$PART" != card ] || exit 0
 
 App/build.sh --demo "$B" || exit 1
 APP="$B/Tonewire Demo.app/Contents/MacOS/Tonewire"
+
+window() {
+    local l
+    for l in en de; do
+        nice -n 12 "$APP" --demo --clicks "$B/clicks-$l" -AppleLanguages "($l)" > "$B/clicks-$l.txt" 2>&1 || {
+            grep -aE "^(FAILED|On the page)" "$B/clicks-$l.txt" | cut -c1-600
+            fail "Clicking ($l)"
+        }
+        echo "ok: clicked through every page ($l)"
+        nice -n 12 "$APP" --demo --pictures "$B/pages-$l" -AppleLanguages "($l)" > "$B/pages-$l.txt" 2>&1 || {
+            sort -rn "$B/pages-$l.txt" | head -5
+            fail "The pages ($l)"
+        }
+        echo "ok: the highest page: $(sort -rn "$B/pages-$l.txt" | head -1) ($l)"
+    done
+}
+[ "$PART" = programs ] || window
+[ "$PART" != window ] || exit 0
 W=$(mktemp -d) || exit 1
 typeset -A PIDS
 BAD=0

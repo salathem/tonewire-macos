@@ -25,14 +25,29 @@ public final class NetworkToCard: BlockSink {
     /// For tests.
     let bridge: ClockBridge
     private let peaks = Peaks()
+    /// `nil`: it takes all of them.
+    private let onlySlot: Int?
 
-    /// `nil`: a rate outside of `rates`, or not 1 to 128 channels.
+    /// `nil`: a rate outside of `rates`, or not 1 to 128 channels, or there is no such slot.
     ///
     /// At first every channel of the card is silent, until somebody connects it.
-    public init?(rate: Double, channels: Int) {
+    ///
+    /// All streams that go through the same one stay together to the frame, and all of them are equally late.
+    ///
+    /// - Parameters:
+    ///   - onlySlot: only this stream goes through. So it can have a delay of its own, and needs less memory.
+    ///   - longestDelay: `minimumDelay` can be so much at most, in nanoseconds. For 500 ms it needs four times
+    ///     as much memory as for 100 ms, 17 MB instead of 4 for all slots.
+    public init?(
+        rate: Double, channels: Int, onlySlot: Int? = nil, longestDelay: Int64 = 100 * FrameTime.millisecond
+    ) {
+        let count = onlySlot == nil ? NetworkChannel.count : NetworkChannel.channelsPerSlot
         guard Self.rates.contains(rate), (1...Self.channelLimit).contains(channels),
-              let bridge = ClockBridge(from: Double(FrameTime.rate), channels: NetworkChannel.count, to: rate)
+              onlySlot.map((0..<Receiver.slots).contains) != false,
+              let bridge = ClockBridge(
+                  from: Double(FrameTime.rate), channels: count, to: rate, longestMinimum: longestDelay)
         else { return nil }
+        self.onlySlot = onlySlot
         self.rate = rate
         self.channels = channels
         self.bridge = bridge
@@ -45,18 +60,40 @@ public final class NetworkToCard: BlockSink {
     /// happens.
     public func connect(_ source: NetworkChannel?, to channel: Int) {
         guard (0..<channels).contains(channel) else { return }
-        bridge.patch.connect(source?.index, to: channel)
+        guard let onlySlot, let source else { return bridge.patch.connect(source?.index, to: channel) }
+        bridge.patch.connect(source.slot == onlySlot ? source.channel : nil, to: channel)
     }
 
     /// What this channel of the card plays.
-    public func source(of channel: Int) -> NetworkChannel? { NetworkChannel(bridge.patch.source(of: channel)) }
+    public func source(of channel: Int) -> NetworkChannel? {
+        let source = bridge.patch.source(of: channel)
+        guard let onlySlot else { return NetworkChannel(source) }
+        return source == Patch.nothing ? nil : NetworkChannel(slot: onlySlot, channel: source)
+    }
 
-    /// The delay should not be shorter than this, in nanoseconds: 3 to 100 ms, 3 at first. It takes more by itself
-    /// if it needs more. Increase it if there are dropouts. When it changes, there is a short pause.
+    /// The delay should not be shorter than this, in nanoseconds: 3 to 100 ms, 3 at first, or up to
+    /// `longestDelay`. It takes more by itself if it needs more. Increase it if there are dropouts. When it
+    /// changes, there is a short pause.
     public var minimumDelay: Int64 {
         get { bridge.minimumDelay }
         set { bridge.minimumDelay = newValue }
     }
+
+    /// `true`: somebody has chosen `minimumDelay` himself, and wants exactly that, from 1 ms on. Nothing is
+    /// added in advance then. It only takes more if the blocks of both sides do not leave enough time, or
+    /// after sound was missing. Set it before the first block, and before `minimumDelay`.
+    public var isMinimumExact: Bool {
+        get { bridge.isMinimumExact }
+        set { bridge.isMinimumExact = newValue }
+    }
+
+    /// The card has stopped, and will begin again with blocks of another size. Then it measures anew how much
+    /// delay it needs. Otherwise it would go by the old ones.
+    public func startOver() { bridge.startOver() }
+
+    /// How much sound was left at least after a block was taken since somebody last asked, in nanoseconds. If
+    /// it gets near zero, a dropout is near too. 0: there was one. `nil`: nothing has been playing.
+    public func takeLeastReserve() -> Int64? { bridge.takeLeastReserve() }
 
     public var status: BufferStatus { bridge.status(at: HostClock.now) }
 
@@ -71,15 +108,17 @@ public final class NetworkToCard: BlockSink {
     func take(_ block: borrowing SoundBlock, now: Int64) {
         guard bridge.ring.begin(frames: SoundBlock.frames, time: block.time, now: now) else { return }
         defer { bridge.ring.end() }
-        for slot in 0..<Receiver.slots {
+        let slots = onlySlot.map { $0..<$0 + 1 } ?? 0..<Receiver.slots
+        for slot in slots {
             let audible = block.audibleChannels(in: slot)
             for channel in 0..<NetworkChannel.channelsPerSlot {
                 let index = slot * NetworkChannel.channelsPerSlot + channel
+                let place = (slot - slots.lowerBound) * NetworkChannel.channelsPerSlot + channel
                 if channel < audible, let sound = block.sound(in: slot, channel: channel) {
-                    peaks.note(bridge.ring.write(index, from: sound, stride: 1), in: index)
+                    peaks.note(bridge.ring.write(place, from: sound, stride: 1), in: index)
                 } else {
                     // The receiver has already faded it out.
-                    bridge.ring.writeSilence(index)
+                    bridge.ring.writeSilence(place)
                 }
             }
         }

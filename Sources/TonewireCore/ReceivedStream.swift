@@ -39,6 +39,9 @@ struct ReceivedStream {
     /// Since then it is no longer punctual. It is checked again, but only for that reason.
     /// If it comes back as punctual as before, there is no need to.
     var missingSince: Int64?
+    /// The last packet as long as it is not accepted, and what the one before said about its frames.
+    private var measured: (ssrc: UInt32, sequenceNumber: UInt16, timestamp: UInt32)?
+    private var bytesPerFrame: Int?
     /// It has been heard before.
     private var hasPlayed = false
     /// Why it is not heard.
@@ -131,10 +134,22 @@ struct ReceivedStream {
         missingSince = nil
         probe = nil
         refusal = nil
+        (measured, bytesPerFrame) = (nil, nil)
     }
 
     /// The same once more, because something about it is wrong now.
     mutating func startOver() { startOver(expecting: expected) }
+
+    /// How large the frames are follows from two packets in a row. Only for whoever wants to know what that is.
+    mutating func measure(_ packet: RTPPacket) {
+        defer { measured = (packet.ssrc, packet.sequenceNumber, packet.timestamp) }
+        guard let measured, measured.ssrc == packet.ssrc,
+              packet.sequenceNumber == measured.sequenceNumber &+ 1
+        else { return }
+        let frames = Int(packet.timestamp &- measured.timestamp)
+        let isRegular = frames > 0 && packet.audio.count.isMultiple(of: frames)
+        bytesPerFrame = isRegular ? packet.audio.count / frames : nil
+    }
 
     /// How many frames this packet has, if the missing talker still sends the same as before.
     func framesAsBefore(_ packet: RTPPacket) -> Int? {
@@ -175,6 +190,7 @@ struct ReceivedStream {
         isAccepted = true
         missingSince = nil
         hasPlayed = true
+        (measured, bytesPerFrame) = (nil, nil)
         goSilent(at: position)
     }
 
@@ -363,7 +379,8 @@ struct ReceivedStream {
         let isUnannounced = isAccepted && expected?.isUnannounced(payloadType) == true
         return StreamStatus(
             state: state(at: now), lost: log.missing, late: late, hasOwnTime: isAccepted && offset != 0,
-            unannouncedPayloadType: isUnannounced ? payloadType : nil)
+            unannouncedPayloadType: isUnannounced ? payloadType : nil,
+            bytesPerFrame: lastAnything.map { now - $0 < FrameTime.second } == true ? bytesPerFrame : nil)
     }
 
     private func state(at now: Int64) -> StreamState {
