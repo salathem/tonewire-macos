@@ -18,6 +18,8 @@ import TonewireNet
         case status
         /// The streams in the network, to choose from.
         case choice
+        /// All networks that this computer has been in. From there it goes back to the setup.
+        case networks
     }
 
     /// A question or a message above the page.
@@ -29,6 +31,8 @@ import TonewireNet
         case remove(IncomingStream)
         /// There is no network right now that could get the clock.
         case clockNotGiven
+        /// Nothing would go out any more in the network where we are. Nothing is changed yet.
+        case endsSending
     }
 
     private(set) var page: Page
@@ -42,6 +46,10 @@ import TonewireNet
     private(set) var clockDevices: [SoundDevice] = []
     private var clock: ClockStatus?
     private(set) var report: Report
+    /// What the page for the setup has to know about the engine. The report itself changes with every number
+    /// that is measured, several times per second. Then macOS would build the page anew every time, also
+    /// while somebody has a menu open and chooses from it.
+    private(set) var facts: SetupFacts
     /// What the bars show. They fall slowly, so that an eye can follow.
     @ObservationIgnored let board = LevelBoard()
     private(set) var programs = ""
@@ -74,6 +82,11 @@ import TonewireNet
     var cueDevice: String? { didSet { if cueDevice != oldValue { chooseCue() } } }
     var cueVolume: Double { didSet { if cueVolume != oldValue { storeCueVolume() } } }
 
+    /// Only on the page for the networks.
+    var networkDrafts: [NetworkDraft] = []
+    /// The way to the networks is under «More», and the way back ends there again.
+    private(set) var comesFromMore = false
+
     /// Only on the page to choose from.
     private(set) var choices: [FoundStream] = []
     private(set) var searchProblem: NetworkProblem?
@@ -92,7 +105,7 @@ import TonewireNet
     @ObservationIgnored private var isSearching = false
     @ObservationIgnored private var sinceReport = 0.0
     @ObservationIgnored private let cue: (any Cue)?
-    @ObservationIgnored private let desk: (any ClockDesk)?
+    @ObservationIgnored private let desk: (any ClockDesk & NetworkDesk)?
     @ObservationIgnored private var sinceCueHint = 0.0
     private static let hintTime = 5.0
     @ObservationIgnored private var sincePress = 0.0
@@ -101,7 +114,7 @@ import TonewireNet
 
     init(
         _ engine: Engine, login: any LoginItem, memory: any AppMemory,
-        cue: (any Cue)? = nil, desk: (any ClockDesk)? = nil,
+        cue: (any Cue)? = nil, desk: (any ClockDesk & NetworkDesk)? = nil,
         findInterfaces: @escaping @Sendable () -> [WiredInterface] = WiredInterface.all,
         pasteboard: NSPasteboard = .general, show: @escaping (URL) -> Void = { NSWorkspace.shared.open($0) }
     ) {
@@ -109,6 +122,7 @@ import TonewireNet
         (self.engine, self.login, self.memory, self.findInterfaces) = (engine, login, memory, findInterfaces)
         let report = engine.report
         self.report = report
+        facts = SetupFacts(report)
         sending = .sending(report, seen: Seen(), hasEverPlayed: memory.hasEverPlayed)
         receiving = .receiving(report, engine.incoming, seen: Seen(), isUnreadable: engine.hasLostIncoming)
         (self.cue, self.desk) = (cue, desk)
@@ -149,6 +163,7 @@ import TonewireNet
         let isNews = seconds == 0 || new != report || shownIncoming != engine.incoming
         // Only what is really new: otherwise the whole window would be drawn again every time.
         if new != report { report = new }
+        if case let new = SetupFacts(new), new != facts { facts = new }
         let playing = names.text(report.programs)
         if playing != programs { programs = playing }
         if report.isSounding, !memory.hasEverPlayed { memory.hasEverPlayed = true }
@@ -238,18 +253,16 @@ import TonewireNet
 
     /// What a new name does to whoever uses the card. `nil`: nothing.
     var nameWarning: String? {
-        guard let card = report.cardName, !draft.cleanName.isEmpty, draft.cleanName != card else {
+        guard let card = facts.cardName, !draft.cleanName.isEmpty, draft.cleanName != card else {
             return nil
         }
-        if !report.programs.isEmpty { return Words.nameInUse.with(programs) }
+        if facts.isUsed { return Words.nameInUse.with(programs) }
         return page == .setup(isFirst: false) ? Words.nameChanges.text : nil
     }
 
     /// Streams that would no longer find their inputs with so few channels. `nil`: all of them do.
     var channelWarning: String? {
-        guard let last = report.incoming.last?.stream, last.inputs.upperBound > draft.channels else {
-            return nil
-        }
+        guard let last = facts.last, last.inputs.upperBound > draft.channels else { return nil }
         return Words.channelsTooFew.with(last.name, Self.inputs(last.inputs))
     }
 
@@ -274,16 +287,20 @@ import TonewireNet
     static func count(_ number: Int?) -> String { number.map { "\($0)" } ?? "–" }
 
     /// Where the clock comes from, and where it goes.
-    var clockText: String {
+    var clockLine: NamedText {
+        NamedText(memory.clockDeviceName ?? memory.clockDevice ?? "", in: clockText(of: NamedText.place))
+    }
+
+    private func clockText(of device: String) -> String {
         guard let clock else {
             let isFromNetwork = report.light == .green && report.setup?.sends == true
             return (isFromNetwork ? Words.clockNetwork : .clockOwn).text
         }
-        let device = memory.clockDeviceName ?? memory.clockDevice ?? ""
         // As long as another clock counts, it does not matter how our own device is.
         if clock.source == .network { return Words.clockNetwork.text }
         let own = Words.clockOwn.text
         let source = switch clock.device {
+        case .measuring: Words.clockMeasures.with(device)
         case .missing: own + " · " + Words.clockDeviceMissing.with(device)
         case .failed(let number): own + " · " + Words.clockDeviceFails.with(device, Int(number))
         default: clock.source == .device ? Words.clockFrom.with(device) : own
@@ -302,9 +319,9 @@ import TonewireNet
         guard let clockDevice, !clockDevices.contains(where: { $0.id == clockDevice }) else { return nil }
         return clockDevice == memory.clockDevice ? memory.clockDeviceName ?? clockDevice : clockDevice
     }
-    /// It is about to be turned on in a network that nobody can recognise the next time.
-    var forgetsClock: Bool {
-        givesClock && desk?.canBeRemembered == false && draft.interface == engine.setup?.interface
+    /// The clock is about to be given to a network that can only be recognised by our own address.
+    var hasNoRouter: Bool {
+        givesClock && here?.hasRouter == false && draft.interface == engine.setup?.interface
     }
 
     /// After the setup, because that one says which network it is about.
@@ -398,8 +415,7 @@ import TonewireNet
         if let desk {
             if case let new = desk.status, new != clock { clock = new }
             if desk.takeRefusal() { notice = .clockNotGiven }
-            // It can also learn by itself which network this is.
-            if case let new = desk.networks, new != memory.clockNetworks { memory.clockNetworks = new }
+            if desk.takeStoreFailure() { notice = .notSaved }
         }
         if let all = cue?.devices, all != cueDevices { cueDevices = all }
         if case .setup = page, let all = desk?.devices, all != clockDevices { clockDevices = all }
@@ -455,7 +471,7 @@ import TonewireNet
 
     func apply() {
         guard let setup = draft.setup else { return }
-        let interface = engine.setup?.interface
+        let (interface, draft) = (engine.setup?.interface, draft)
         notice = nil
         do {
             try engine.change(to: setup)
@@ -464,8 +480,10 @@ import TonewireNet
             return
         }
         report = engine.report
+        facts = SetupFacts(report)
         let isFirst = page == .setup(isFirst: true)
         page = memory.hasAskedAboutLogin ? .status : .loginQuestion
+        approve(setup, draft, isFirst: isFirst, isElsewhere: setup.interface != interface)
         if !isFirst {
             changeLogin()
             changeClock(from: interface)
@@ -476,14 +494,91 @@ import TonewireNet
     func beginChange() {
         (notice, details) = (nil, nil)
         releaseCue()
-        draft = SetupDraft(engine.setup)
+        draft = SetupDraft(engine.setup, sendsHere: sendsHere)
         startsAtLogin = login.state != .off
         (clockDevice, givesClock) = (desk?.followed, desk?.isGiving ?? false)
         clockDevices = desk?.devices ?? []
+        comesFromMore = false
         page = .setup(isFirst: false)
     }
 
     func cancelChange() { page = .status }
+
+    // MARK: - Clicking: the network
+
+    /// `nil`: nobody knows it yet, or there is none.
+    private var here: KnownNetwork? {
+        switch desk?.place {
+        case .asking(let network), .allowed(let network), .refused(let network): network
+        default: nil
+        }
+    }
+
+    /// As long as nobody knows where we are, only the setup counts.
+    private var sendsHere: Bool { here.map { $0.sends == true } ?? true }
+
+    /// The setup would send, but in this network nobody has allowed it.
+    var isOnlySilentHere: Bool { engine.setup?.sends == true && !sendsHere }
+
+    /// Whoever says «Done», and can see on the page that it sends, means the network where he is. But only
+    /// if he has decided something about that right there: whoever only changes the delay allows nothing.
+    private func approve(_ setup: Setup, _ draft: SetupDraft, isFirst: Bool, isElsewhere: Bool) {
+        guard setup.sends, !draft.onlyListens else { return }
+        if isFirst || isElsewhere {
+            desk?.approve(.ifNobodyHasAnswered, on: setup.interface)
+        } else if draft.turnsSendingOn {
+            desk?.approve(.turnedOn, on: setup.interface)
+        }
+    }
+
+    /// Somebody has said that nothing should go out in this network.
+    var isRefusedHere: Bool {
+        if case .refused = report.place { report.setup?.sends == true } else { false }
+    }
+
+    /// Whether sound may go out in the network where we are.
+    func answer(sends: Bool) {
+        details = nil
+        desk?.answer(sends: sends)
+        look(after: 0)
+    }
+
+    var hasNetworks: Bool { desk?.networks.isEmpty == false }
+
+    /// The one where we are comes first, then those that were seen last.
+    func beginNetworks() {
+        let (all, id) = (desk?.networks ?? [], here?.id)
+        networkDrafts = all.map { NetworkDraft($0, isHere: $0.id == id) }.sorted { one, other in
+            one.isHere != other.isHere ? one.isHere : one.network.lastSeen > other.network.lastSeen
+        }
+        comesFromMore = true
+        page = .networks
+    }
+
+    /// Nothing is lost on the page of the setup.
+    func cancelNetworks() {
+        draft.show(sendsHere: sendsHere)
+        page = .setup(isFirst: false)
+    }
+
+    func finishNetworks() {
+        let ends = networkDrafts.contains { $0.isHere && $0.network.sends == true && $0.choice != .sends }
+        if ends, report.isSending, report.isSounding || !report.programs.isEmpty {
+            notice = .endsSending
+        } else { applyNetworks() }
+    }
+
+    func applyNetworks() {
+        notice = nil
+        guard let desk else { return }
+        let choices = Dictionary(uniqueKeysWithValues: networkDrafts.map { ($0.id, $0) })
+        // Another one may have been added while somebody was reading.
+        let new = desk.networks.compactMap { network in
+            choices[network.id].map { $0.applied(to: network) } ?? network
+        }
+        if new != desk.networks { desk.replace(new) }
+        cancelNetworks()
+    }
 
     func answerLogin(_ yes: Bool) {
         memory.hasAskedAboutLogin = true
@@ -576,6 +671,7 @@ import TonewireNet
             // Only whoever says «Done» there really sends.
             beginChange()
             draft.onlyListens = false
+        case .allowHere: open(.side(.sending))
         case .own, .incoming:
             let bars = sending.bars + receiving.bars
             let begin = bars.first { $0.kind == kind }?.channels.lowerBound
@@ -682,3 +778,18 @@ struct Heard: Equatable {
 
 /// What somebody hears who presses.
 enum CueState { case waiting, playing }
+
+/// What somebody has to know who changes the setup. No numbers, so it hardly ever changes.
+struct SetupFacts: Equatable {
+    var hasCard: Bool
+    var cardName: String?
+    /// Programs play into the card, or record from it.
+    var isUsed: Bool
+    /// The stream on the last inputs.
+    var last: IncomingStream?
+
+    init(_ report: Report) {
+        (hasCard, cardName) = (report.hasCard, report.cardName)
+        (isUsed, last) = (!report.programs.isEmpty, report.incoming.last?.stream)
+    }
+}

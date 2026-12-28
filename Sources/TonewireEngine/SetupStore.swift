@@ -2,6 +2,7 @@
 // Copyright 2026 The Tonewire authors
 
 import Foundation
+import TonewireCore
 
 /// Where the `Setup` and the `Incoming` streams are stored: files that a person can read.
 public struct SetupStore: Sendable {
@@ -17,6 +18,7 @@ public struct SetupStore: Sendable {
 
     private static let setup = "setup"
     private static let received = "received"
+    private static let networks = "networks"
 
     public let folder: URL
     private var version: URL { folder.appending(path: "announced") }
@@ -35,6 +37,47 @@ public struct SetupStore: Sendable {
 
     func loadIncoming() -> Stored<Incoming> { load(Self.received) }
     func save(_ incoming: Incoming) throws(Failure) { try save(incoming, Self.received) }
+
+    /// Where somebody has allowed what. If nobody can read it, nothing is allowed anywhere, and it asks
+    /// again. `clocks`: what version 0.3.0 has remembered. It only counts as long as there is no file.
+    public func loadNetworks(clocks: Set<String> = []) -> [KnownNetwork] {
+        let stored: Stored<[StoredNetwork]> = load(Self.networks)
+        return switch stored {
+        case .found(let all): all.map(\.network)
+        case .nothing: KnownNetwork.from030(clocks)
+        case .unreadable: []
+        }
+    }
+
+    public func save(_ networks: [KnownNetwork]) throws(Failure) {
+        try save(networks.map(StoredNetwork.init), Self.networks)
+    }
+
+    /// The same as a `KnownNetwork`, but with a date that a person can read.
+    private struct StoredNetwork: Codable, Equatable, Sendable {
+        var id: String
+        var range: String
+        var router: Bool
+        /// `nil`: not since version 0.3.0.
+        var lastSeen: String?
+        /// `nil`: nobody has answered.
+        var sends: Bool?
+        var givesClock: Bool
+
+        init(_ network: KnownNetwork) {
+            (id, range, router) = (network.id, network.range, network.hasRouter)
+            (sends, givesClock) = (network.sends, network.givesClock)
+            lastSeen = network.lastSeen > 0
+                ? Date(timeIntervalSince1970: Double(network.lastSeen)).formatted(.iso8601) : nil
+        }
+
+        var network: KnownNetwork {
+            let date = lastSeen.flatMap { try? Date($0, strategy: .iso8601) }
+            return KnownNetwork(
+                id: id, hasRouter: router, range: range, lastSeen: Int64(date?.timeIntervalSince1970 ?? 0),
+                sends: sends, givesClock: givesClock)
+        }
+    }
 
     private func load<Content: Decodable>(_ name: String) -> Stored<Content> {
         do {

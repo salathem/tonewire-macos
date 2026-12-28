@@ -28,7 +28,7 @@ final class Worker {
         var delay: @Sendable (_ measured: Int64?, _ wanted: Int64) -> Int64? = { measured, _ in measured }
         /// The oldest driver that has everything we need.
         var neededDriver = 1
-        var clocks: any EngineClocks = NoClocks()
+        var desk: any EngineDesk = NoDesk()
         /// Lets somebody listen to what goes out.
         var tap: @Sendable (_ source: any BlockSource, _ slot: Int) -> any BlockSource = { source, _ in
             source
@@ -96,6 +96,8 @@ final class Worker {
     private var steering = CardSteering()
     private var steered: Int64?
     private var isLeading = false
+    /// Somebody has said that nothing should go out in this network.
+    private var isRefused = false
     /// The last light that was not orange, and when.
     private var lastGood: (light: Light, time: Int64)?
 
@@ -117,7 +119,7 @@ final class Worker {
         }
         if asleep - (self.asleep ?? asleep) > FrameTime.second { wakeUp(at: now) }
         self.asleep = asleep
-        parts.clocks.work(at: now)
+        parts.desk.work(at: now)
         if hasNews {
             toNetwork.hurry()
             fromNetwork.hurry()
@@ -132,12 +134,18 @@ final class Worker {
 
         let reason = prepareCard(setup, wish.mayRename, at: now)
         var report = describeCard(Report(light: .green, setup: setup))
+        (report.place, report.lacksAddress) = (parts.desk.place, parts.desk.lacksAddress(at: now))
         report.incoming = listening.reports(card: playIncoming(listening, reason, at: now), at: now)
+            .map { Self.withAddress($0, report) }
         if looks { listening.follow(at: now, listeners.followed) }
-        if let sending {
+        isRefused = if case .refused? = report.place { true } else { false }
+        if let sending, !isRefused {
             send(sending, setup, reason ?? takeSound(sending, at: now), &report, at: now)
         } else {
-            report.light = light(first([reason] + Self.reasons(report.incoming)), .green, at: now)
+            // Nobody wants the sound, so nobody takes it.
+            toNetwork.close(card)
+            report.light = sending != nil && report.incoming.isEmpty
+                ? .off : light(first([reason] + Self.reasons(report.incoming)), .green, at: now)
         }
         report.isCardLed = lead(at: now)
         if report.isCardOutdated, case .orange(.cardFails) = report.light {
@@ -150,7 +158,7 @@ final class Worker {
     /// microphone may be forbidden.
     private func opensNow(at now: Int64) -> Bool {
         guard state.driver != nil else { return false }
-        return sending != nil && state.permission == .granted && toNetwork.opensNow(at: now)
+        return sending != nil && !isRefused && state.permission == .granted && toNetwork.opensNow(at: now)
             || listening?.isNeeded == true && fromNetwork.opensNow(at: now)
     }
 
@@ -169,7 +177,7 @@ final class Worker {
         sending?.outlet.stop()
         listening?.stop()
         (sending, listening, setup) = (nil, nil, nil)
-        parts.clocks.use(nil)
+        parts.desk.use(nil)
     }
 
     // MARK: - Beginning anew
@@ -182,7 +190,9 @@ final class Worker {
             if let new { sending?.setDelay(new.sendDelay) } else { stop() }
             return
         }
-        if new.interface != setup?.interface { parts.clocks.use(new.interface) }
+        // In this order: whoever does not want to send any more should not be asked for it either.
+        parts.desk.wantToSend(new.sends)
+        if new.interface != setup?.interface { parts.desk.use(new.interface) }
         // What comes in can play on if neither the card nor the cable is another one.
         if new.channels != setup?.channels { closeCard() }
         if restart.contains(.receiving) {
@@ -220,7 +230,6 @@ final class Worker {
 
     /// Usually everything goes on by itself.
     private func wakeUp(at now: Int64) {
-        parts.clocks.wakeUp()
         toNetwork.wakeUp(at: now)
         fromNetwork.wakeUp(at: now)
         looked = nil
@@ -322,7 +331,7 @@ final class Worker {
     private func lead(at now: Int64) -> Bool {
         guard steered.map({ now - $0 >= Self.steersEvery }) ?? true else { return isLeading }
         steered = now
-        guard state.driver?.version ?? 1 >= Self.driverWithClock, let source = parts.clocks.lead(at: now)
+        guard state.driver?.version ?? 1 >= Self.driverWithClock, let source = parts.desk.lead(at: now)
         else {
             // Whoever comes next is somebody else.
             steering = CardSteering()
@@ -344,7 +353,7 @@ final class Worker {
         let all = sending.streams.map { statuses[$0.id] }
         noteVersions(all)
         // The card first: without it nothing helps.
-        let reason = first([cardReason] + all.map(Self.reason))
+        let reason = first([cardReason] + all.map { Self.reason($0, report) })
             ?? (parts.flows(sending.toNetwork, now) ? nil : .preparing)
         report.light = light(reason, isInTime(all, at: now) ? .green : .yellow, at: now)
         report.isSending = all.contains { $0?.state == .sending }
@@ -370,15 +379,37 @@ final class Worker {
     }
 
     /// `nil`: this stream goes out.
-    private static func reason(_ status: SendingStatus?) -> Reason? {
+    private static func reason(_ status: SendingStatus?, _ report: Report) -> Reason? {
         switch status?.state {
         case nil: .preparing
+        case .notAllowed:
+            switch report.place {
+            case .asking: .unknownNetwork
+            case .nowhere(let problem): .network(problem)
+            // It was allowed a moment ago, and the sender has not noticed it yet.
+            case .allowed: .preparing
+            case nil, .recognising, .refused: recognising(report)
+            }
         case .listening: .checkingAddress
         case .sending: nil
         case .taken(let other): .addressTaken(by: other)
         case .targetNotAllowed: .addressNotAllowed
+        // The cable is in, and an address may still come.
+        case .problem(.noAddress) where report.place == .recognising: recognising(report)
         case .problem(let problem): .network(problem)
         }
+    }
+
+    private static func recognising(_ report: Report) -> Reason {
+        report.lacksAddress ? .noNetworkAddress : .recognisingNetwork
+    }
+
+    /// Whoever listens only knows that there is no address. As long as the cable is in, one may still come.
+    private static func withAddress(_ one: IncomingReport, _ report: Report) -> IncomingReport {
+        guard one.state == .network(.noAddress), report.place == .recognising else { return one }
+        var one = one
+        one.state = report.lacksAddress ? .noNetworkAddress : .checking
+        return one
     }
 
     private func noteVersions(_ all: [SendingStatus?]) {
@@ -433,6 +464,7 @@ final class Worker {
             case .playing, .silent: nil
             case .checking: .checkingStreams
             case .network(let problem): .network(problem)
+            case .noNetworkAddress: .noNetworkAddress
             case .card(let reason): reason
             default: .incoming(name: report.stream.name, report.state)
             }
@@ -445,7 +477,9 @@ final class Worker {
             return good
         }
         // Nobody can do anything about it, and it is probably over at once.
-        if [.preparing, .checkingStreams].contains(reason), let lastGood, now - lastGood.time < Self.calmFor {
+        if [.preparing, .checkingStreams, .recognisingNetwork].contains(reason), let lastGood,
+            now - lastGood.time < Self.calmFor
+        {
             return lastGood.light
         }
         return .orange(reason)

@@ -26,15 +26,19 @@ struct FieldContent: Equatable {
             case add
             /// Nothing goes out, and here somebody can change that.
             case turnOn
+            /// The same, only for this network.
+            case allowHere
 
             /// Not a stream, but something to click.
-            var isOffer: Bool { self == .add || self == .turnOn }
+            var isOffer: Bool { [.add, .turnOn, .allowHere].contains(self) }
         }
         enum Health: Equatable {
             /// It arrives. Also if it is silent: only the details say so.
             case fine
             case waiting
             case problem
+            /// It does nothing until somebody has decided.
+            case off
         }
 
         var kind: Kind
@@ -63,6 +67,8 @@ struct FieldContent: Equatable {
     var bars: [Bar] = []
     /// Nothing here is used.
     var isOff = false
+    /// This stands in place of both lines: a question, and below it two buttons.
+    var question: String?
 
     /// The channels in rows, as they stand in the window. The first one is 1.
     var rows: [ClosedRange<Int>] {
@@ -97,14 +103,22 @@ extension FieldContent {
             field.bars = [Bar(kind: .turnOn, channels: 1...min(field.channels, Look.places(field.channels)))]
             return field
         }
+        if case .refused = report.place {
+            (field.isOff, field.reason) = (true, Words.refusedHere.text)
+            field.bars = [
+                Bar(kind: .allowHere, channels: 1...min(field.channels, Look.places(field.channels)))
+            ]
+            return field
+        }
         field.lamp = Lamp(report.light)
+        if report.light == .orange(.unknownNetwork) { field.question = Words.askTitle.text }
         if case .orange = report.light { field.reason = Explanation(report).title } else if !hasEverPlayed {
             // The first thing that somebody has to do after the setup.
             field.reason = Words.chooseOutput.with(report.cardName ?? setup.name)
         }
         let health: Bar.Health = switch field.lamp {
         case .yellow: .waiting
-        case .orange: .problem
+        case .orange: field.question == nil ? .problem : .off
         default: .fine
         }
         field.bars = (0..<setup.streamCount).map { place in
@@ -185,6 +199,7 @@ extension FieldContent.Lamp {
         self = switch light {
         case .green, .yellow: .green
         case .orange(let reason): reason.isWaiting ? .yellow : .orange
+        case .off: .off
         }
     }
 }

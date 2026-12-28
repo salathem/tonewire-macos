@@ -19,9 +19,10 @@ public protocol StreamOutlet: Sendable {
 struct NetworkOutlet: StreamOutlet {
     private let sender: StreamSender
 
-    init(interface: String, _ clocks: SystemClocks) {
+    init(interface: String, _ desk: SystemDesk) {
+        let watch = desk.watch(at: interface)
         sender = StreamSender(
-            interface: interface, clock: clocks.networkClock(at: interface), pace: clocks.device)
+            interface: interface, permit: watch.permit, clock: watch.clock, pace: desk.device)
     }
 
     func begin(_ stream: OwnStream, from source: any BlockSource) -> Bool {

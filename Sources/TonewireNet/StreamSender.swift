@@ -68,6 +68,8 @@ public final class StreamSender: Sendable {
     /// - Parameters:
     ///   - interface: The name the system uses, for example `en7`. Never Wi-Fi: audio must not go out there as
     ///     multicast (SPEC section 3).
+    ///   - permit: From the `NetworkWatch` of the same interface. **Nothing goes out in a network where
+    ///     nobody has allowed it,** and in a new one nobody has.
     ///   - dscp: How urgent the network should take the packets, 0 to 63. 34 is usual for AES67, some networks
     ///     use other numbers (SPEC section 3).
     ///   - showsHardwareAddress: The announcement names the hardware address of the interface as our clock, as
@@ -77,11 +79,11 @@ public final class StreamSender: Sendable {
     ///   - pace: As long as there is no network clock, the streams run as fast as this, for example like a
     ///     sound card. They are still class F: nobody else knows that clock. `nil`: like this computer.
     public convenience init(
-        interface: String, dscp: UInt8 = 34, showsHardwareAddress: Bool = true,
+        interface: String, permit: SendPermit, dscp: UInt8 = 34, showsHardwareAddress: Bool = true,
         clock: NetworkClock? = nil, pace: (any PaceSource)? = nil
     ) {
         self.init(Transmission.Setup(
-            interface: interface, dscp: dscp, showsHardwareAddress: showsHardwareAddress,
+            interface: interface, permit: permit, dscp: dscp, showsHardwareAddress: showsHardwareAddress,
             clock: clock, pace: pace))
     }
 
@@ -127,6 +129,9 @@ public final class StreamSender: Sendable {
 }
 
 public enum SendingState: Equatable, Sendable {
+    /// Nobody has allowed it in this network, or it is not certain yet which one it is. Nothing goes out. The
+    /// `NetworkWatch` knows more.
+    case notAllowed
     /// Whether somebody else is at this address. That takes twelve seconds.
     case listening
     case sending

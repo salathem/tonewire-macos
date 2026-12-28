@@ -278,7 +278,7 @@ public final class CuePlayer: Sendable {
     private func lookFor(_ uid: String, _ now: Int64) {
         desk.nextAttempt = now + Self.tryAgainAfter
         let isThere = devices.all(for: .listening).contains { $0.uid == uid }
-        content.withLock { $0.trouble = isThere ? nil : .missing }
+        say(isThere ? nil : .missing, about: uid)
     }
 
     /// Often as long as a card is open, and otherwise every two seconds. Without a card there is nothing to
@@ -311,14 +311,23 @@ public final class CuePlayer: Sendable {
             }
             (desk.voice, desk.rate, desk.looked, desk.last) = (voice, rate, now, (HostClock.now, 0))
             wishes.isListening.store(true, ordering: .relaxed)
-            content.withLock { ($0.isOpen, $0.trouble) = (true, nil) }
+            content.withLock { $0.isOpen = true }
+            say(nil, about: uid)
         } catch {
             let trouble: Status = switch error {
             case .missing: .missing
             case .inUse: .inUse
             default: .problem(error.number)
             }
-            content.withLock { $0.trouble = trouble }
+            say(trouble, about: uid)
+        }
+    }
+
+    /// Opening a card may take long. If somebody has chosen another one in the meantime, this is not about
+    /// that one.
+    private func say(_ trouble: Status?, about uid: String) {
+        content.withLock { content in
+            if content.chosen == uid { content.trouble = trouble }
         }
     }
 

@@ -77,22 +77,25 @@ private let app = URL(filePath: #filePath).deletingLastPathComponent().appending
             .microphoneDenied, .cardFails(-1), .audioSystemHangs, .addressTaken(by: 1), .addressNotAllowed,
             .network(.noInterface), .network(.noAddress), .network(.wiFi), .network(.portTaken),
             .network(.notPermitted(1)), .network(.system(1)), .cardOutdated, .checkingStreams, .nothingChosen,
+            .recognisingNetwork, .unknownNetwork, .noNetworkAddress,
         ]
         var titles: Set<String> = []
-        for light in [Light.green, .yellow] + reasons.map(Light.orange) {
+        for light in [Light.green, .yellow, .off] + reasons.map(Light.orange) {
             let explanation = Explanation(Report(light: light, setup: .test()))
             titles.insert(explanation.title)
             // Without a bundle a text is its own key.
             for key in [explanation.title, explanation.text] {
                 #expect(Words(rawValue: key) != nil, "\(light) \(key)")
             }
-            guard case .orange(let reason) = light, !reason.isWaiting else { continue }
+            // A question may say a little more.
+            guard case .orange(let reason) = light, !reason.isWaiting, reason != .unknownNetwork
+            else { continue }
             for language in Self.languages {
                 let text = try #require(try texts(language)[explanation.text])
                 #expect(text.hasSuffix(".") && text.count(where: { $0 == "." }) == 1, "\(language): \(text)")
             }
         }
-        #expect(titles.count == reasons.count + 2)
+        #expect(titles.count == reasons.count + 3)
     }
 
     @Test("The three signs in the menu bar are different also without colors")
@@ -154,7 +157,6 @@ private let app = URL(filePath: #filePath).deletingLastPathComponent().appending
     var cueDevice, cueDeviceName: String?
     var cueVolume: Double?
     var clockDevice, clockDeviceName: String?
-    var clockNetworks: Set<String> = []
 }
 
 /// Everything that somebody can click, without a window.

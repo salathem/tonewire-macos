@@ -60,14 +60,14 @@ public final class Engine: Sendable {
     public let hasLostIncoming: Bool
 
     /// The real one. It opens no card and sends nothing until `start` is called, and until somebody has set
-    /// it up. The window needs the clocks and the cue too, so both come from outside.
-    public convenience init(store: SetupStore = .usual, clocks: SystemClocks, cue: SystemCue) {
+    /// it up. The window needs the desk and the cue too, so both come from outside.
+    public convenience init(store: SetupStore = .usual, desk: SystemDesk, cue: SystemCue) {
         self.init(
             store,
             Worker.Parts(
-                card: TonewireCard(), openOutlet: { NetworkOutlet(interface: $0, clocks) },
+                card: TonewireCard(), openOutlet: { NetworkOutlet(interface: $0, desk) },
                 openInlet: { NetworkInlet(interface: $0, into: $1, through: cue.tap($1)) },
-                openSearch: { NetworkSearch(interface: $0) }, clocks: clocks,
+                openSearch: { NetworkSearch(interface: $0) }, desk: desk,
                 tap: { cue.tap($0, slot: $1) }))
     }
 
@@ -246,6 +246,7 @@ public final class Engine: Sendable {
             self?.hasNews.store(true, ordering: .relaxed)
             self?.alarm.signal()
         }
+        parts.desk.watch { [weak self] in self?.alarm.signal() }
         var (light, isCardLed) = (nil as Light?, false)
         while !isStopping.load(ordering: .relaxed) {
             let wish = shared.withLock { content in

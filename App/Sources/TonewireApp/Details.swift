@@ -99,9 +99,8 @@ private struct SendingReason: View {
 
     var body: some View {
         let explanation = Explanation(model.report)
-        Text(model.sending.isOff ? Words.sendingIsOff.text : explanation.title)
-            .font(.system(size: 14, weight: .bold))
-        if !model.sending.isOff {
+        Text(title(explanation)).font(.system(size: 14, weight: .bold))
+        if model.isRefusedHere { Paragraph(Words.refusedText.text) } else if !model.sending.isOff {
             Paragraph(explanation.text)
             if let detail = explanation.detail { Paragraph(detail, isQuiet: true).textSelection(.enabled) }
             if model.report.isCardOutdated, model.report.light != .orange(.cardOutdated) {
@@ -115,9 +114,24 @@ private struct SendingReason: View {
                 }
             }
         }
+        if case .asking(let network) = model.report.place, model.sending.question != nil {
+            if !network.hasRouter { Paragraph(Words.networkNoRouter.text, isQuiet: true) }
+            HStack(spacing: 6) {
+                Button(Words.askYes.text) { model.answer(sends: true) }
+                Button(Words.askNo.text) { model.answer(sends: false) }
+            }
+        }
+        if model.isRefusedHere { Button(Words.askYes.text) { model.answer(sends: true) } }
         if let help = explanation.help {
             Button(Words.openSystemSettings.text) { model.openSettings(help) }
         }
+    }
+}
+
+extension SendingReason {
+    private func title(_ explanation: Explanation) -> String {
+        if model.isRefusedHere { return Words.refusedHere.text }
+        return model.sending.isOff ? Words.sendingIsOff.text : explanation.title
     }
 }
 

@@ -12,11 +12,15 @@ import TonewireCore
 /// Nothing in here puts a packet on the network. Only `SendSocket` can do that.
 final class Transmission: Sendable {
     typealias Open =
-        @Sendable (_ target: SendTarget, _ place: SendPlace, _ dscp: UInt8) throws(GroupSocket.Failure) -> SendSocket
+        @Sendable (
+            _ target: SendTarget, _ place: SendPlace, _ dscp: UInt8, _ ticket: SendPermit.Ticket
+        ) throws(GroupSocket.Failure) -> SendSocket
 
-    /// What is usual. Only tests change more than the first three.
+    /// What is usual. Only tests change more than the first four.
     struct Setup: Sendable {
         var interface: String
+        /// Whether anything may go out where we are.
+        var permit: SendPermit
         var dscp: UInt8 = 34
         var showsHardwareAddress = true
         /// `nil`: we always set the pace ourselves.
@@ -90,9 +94,9 @@ final class Transmission: Sendable {
     init(_ setup: Setup) { self.setup = setup }
 
     @Sendable static func openSocket(
-        _ target: SendTarget, _ place: SendPlace, _ dscp: UInt8
+        _ target: SendTarget, _ place: SendPlace, _ dscp: UInt8, _ ticket: SendPermit.Ticket
     ) throws(GroupSocket.Failure) -> SendSocket {
-        try SendSocket(to: target, at: place, dscp: dscp)
+        try SendSocket(to: target, at: place, dscp: dscp, with: ticket)
     }
 
     /// Nobody may call a source while somebody else still does. So it begins when `previous` has finished.
@@ -267,6 +271,8 @@ final class Transmission: Sendable {
     /// What only this thread knows.
     private struct Desk {
         var lines: [Line] = []
+        /// `nil`: nothing may go out where we are.
+        var ticket: SendPermit.Ticket?
         var looked: Int64?
         var askedForWiFi: Int64 = 0
         var isWiFi = false
@@ -301,6 +307,7 @@ final class Transmission: Sendable {
             for stream in allStreams where !desk.lines.contains(where: { $0.stream === stream }) {
                 desk.lines.append(Line(stream: stream))
             }
+            askForPermission(&desk)
             lookAround(&desk, at: now)
             openEars(&desk, at: now)
             listen(&desk, packet, details)
@@ -308,6 +315,7 @@ final class Transmission: Sendable {
             chooseClockName(&desk, at: now)
             announce(&desk, at: now)
             removeFinished(&desk)
+            sayNothingMore(&desk)
             if isStopping.load(ordering: .relaxed), streams.withLock(\.isEmpty) { break }
             waker.wait(atMost: 100)
         }
@@ -345,6 +353,54 @@ final class Transmission: Sendable {
             line.stream.rest()
         }
         for line in old { line.ear?.close() }
+    }
+
+    // MARK: May it?
+
+    private func askForPermission(_ desk: inout Desk) {
+        let new = setup.permit.ticket(for: .sound)
+        guard new?.connection != desk.ticket?.connection else { return }
+        let old = desk.ticket
+        desk.ticket = new
+        // Until now nothing was open, so there is nothing to end either.
+        guard let old else { return }
+        // Somebody does not want it here any more. Then it fades out and says goodbye. But if this is another
+        // network, everything stops at once, and nobody here has ever heard of us.
+        beginAnew(&desk, saysGoodbye: new == nil && old.isValid)
+    }
+
+    /// All streams listen again before they send, as soon as they may.
+    private func beginAnew(_ desk: inout Desk, saysGoodbye: Bool) {
+        let old = desk.lines
+        streams.withLock { streams in
+            for i in desk.lines.indices {
+                let stream = desk.lines[i].stream
+                guard !stream.isOver, !desk.lines[i].isStep(.notAllowed) else { continue }
+                let new = OutgoingStream(stream.stream, from: stream.source)
+                if saysGoodbye, desk.lines[i].socket != nil {
+                    // This line stays until it is silent. The new one comes with the next round.
+                    stream.end()
+                    streams.append(new)
+                } else {
+                    desk.lines[i] = Line(stream: new)
+                    if let place = streams.firstIndex(where: { $0 === stream }) { streams[place] = new }
+                }
+            }
+        }
+        let gone = old.filter { line in !desk.lines.contains { $0.stream === line.stream } }
+        if !gone.isEmpty { close(gone, thenOpen: desk.lines) }
+        guard !saysGoodbye else { return }
+        desk.outlet?.close()
+        desk.outlet = nil
+    }
+
+    /// The last goodbye has gone out. In another network the socket for announcements would be the wrong one.
+    private func sayNothingMore(_ desk: inout Desk) {
+        guard desk.ticket == nil, desk.outlet != nil,
+              !desk.lines.contains(where: { $0.isStep(.ending) || $0.isStep(.done) })
+        else { return }
+        desk.outlet?.close()
+        desk.outlet = nil
     }
 
     // MARK: The interface
@@ -405,7 +461,8 @@ final class Transmission: Sendable {
     // MARK: Is somebody else there?
 
     private func openEars(_ desk: inout Desk, at now: Int64) {
-        guard let interface = desk.place?.interface, desk.address != nil else { return }
+        // Until somebody allows it, there is no reason to listen whether the address is free.
+        guard desk.ticket != nil, let interface = desk.place?.interface, desk.address != nil else { return }
         func open(_ target: SendTarget) throws(GroupSocket.Failure) -> GroupSocket {
             let new = try setup.hear(target.group, target.port)
             do throws(GroupSocket.Failure) {
@@ -550,7 +607,7 @@ final class Transmission: Sendable {
     private static func isFailure(_ number: Int32) -> Bool { ![0, ENOBUFS, EAGAIN].contains(number) }
 
     private func openSockets(_ desk: inout Desk, at now: Int64) {
-        guard let place = desk.place, let address = desk.address else { return }
+        guard let ticket = desk.ticket, let place = desk.place, let address = desk.address else { return }
         var old: [Line] = []
         var hasNew = false
         for i in desk.lines.indices {
@@ -569,7 +626,7 @@ final class Transmission: Sendable {
                   desk.lines.count(where: { $0.socket != nil }) < StreamSender.limit
             else { continue }
             do throws(GroupSocket.Failure) {
-                desk.lines[i].socket = try setup.open(target, place, setup.dscp)
+                desk.lines[i].socket = try setup.open(target, place, setup.dscp, ticket)
                 desk.lines[i].freeAt = address
                 line.stream.finishListening(.sending)
                 hasNew = true
@@ -646,8 +703,10 @@ final class Transmission: Sendable {
     private func tell(_ desk: inout Desk, _ bytes: [UInt8]) -> Int32 {
         guard let place = desk.place, desk.address != nil else { return ENETDOWN }
         if desk.outlet == nil {
+            guard let ticket = desk.ticket else { return ENETDOWN }
             do throws(GroupSocket.Failure) {
-                desk.outlet = try setup.open(SendTarget(announcementsTo: setup.announcementPort), place, setup.dscp)
+                let target = SendTarget(announcementsTo: setup.announcementPort)
+                desk.outlet = try setup.open(target, place, setup.dscp, ticket)
             } catch { return error.number }
         }
         let error = bytes.withUnsafeBytes { desk.outlet?.transmit($0) } ?? 0
@@ -707,6 +766,7 @@ final class Transmission: Sendable {
     private func state(of stream: OutgoingStream) -> SendingState {
         let step = stream.step.load(ordering: .acquiring)
         if step == .notAllowed { return .targetNotAllowed }
+        if setup.permit.ticket(for: .sound) == nil { return .notAllowed }
         // As long as it only listens whether that is still so, nothing has changed.
         let wasTaken = stream.takenSince.load(ordering: .relaxed) != OutgoingStream.never
         if step == .taken || step == .listening && wasTaken {

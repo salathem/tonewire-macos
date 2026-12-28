@@ -25,6 +25,7 @@ enum DemoClicks {
         settings(folder)
         mouse(folder)
         toggling(folder)
+        asking(folder)
         print("ok: every page")
         exit(0)
     }
@@ -373,8 +374,78 @@ enum DemoClicks {
         // The other clock of the network has gone, so ours counts now.
         desk.loseOther()
         let text = Words.clockFrom.with("Audio interface") + " · " + Words.clockIsGiven.text
-        hand.wait("It does not say whose clock it is") { $0.clockText == text }
+        hand.wait("It does not say whose clock it is") { $0.clockLine.text == text }
         hand.expect(text)
+    }
+
+    /// A new network: the question, both answers, and the list of all networks. With the mouse, because the
+    /// buttons lie on top of a larger one.
+    private static func asking(_ folder: URL) {
+        let hand = Hand(
+            Demo.Stage(.green, channels: 8, incoming: ["Monitor mix"], at: PretendedDesk.withoutRouter),
+            folder,
+            "asking")
+        let desk = hand.stage.desk
+        hand.wait("It does not ask") { $0.sending.question == Words.askTitle.text }
+        hand.expect(Words.askTitle.text)
+        hand.check(
+            hand.model.sending.lamp == .orange && !hand.model.report.isSending, "It sends without an answer")
+        hand.wait("The levels do not move") { ($0.board.levels[.sending]?.first ?? 0) > 0 }
+        hand.picture("question")
+        // Everything beside the buttons shows the whole sentence.
+        hand.click(Words.delaySending.text, .word)
+        hand.expect(Words.askText.text)
+        hand.expect(Words.networkNoRouter.text)
+        hand.picture("whole-question")
+        hand.closeDetails()
+
+        for place in Hand.Place.allCases {
+            hand.click(Words.askNo.text, place)
+            hand.wait("Not here, but it still asks") { $0.sending.isOff && $0.sending.question == nil }
+            hand.check(
+                hand.model.details == nil && hand.model.isRefusedHere, "«No» does something else")
+            hand.expect(Words.refusedHere.text)
+            desk.forgetAnswer()
+            hand.wait("It does not ask again") { $0.sending.question != nil }
+        }
+        hand.click(Words.askNo.text, .word)
+        hand.wait("It still asks") { $0.sending.isOff }
+        hand.picture("not-here")
+        // This leads to the same place, and only the button there really sends.
+        hand.click(Words.sendHere.text, .empty)
+        hand.expect(Words.refusedText.text)
+        hand.check(hand.model.isRefusedHere, "It sends already")
+        hand.press(Words.askYes.text)
+        hand.wait("It does not send") { $0.report.isSending && $0.sending.lamp == .green }
+
+        // The list, and back without losing anything.
+        desk.know(PretendedDesk.many)
+        hand.click(Words.changeSettings.text, .word)
+        hand.click(Words.more.text, .word)
+        hand.type("Hall", into: .name)
+        hand.click(Words.networksTitle.text, .empty)
+        hand.expect(Words.networkNow.text)
+        hand.picture("networks")
+        hand.model.networkDrafts[0].choice = .silent
+        // Something plays, and it would end here. So it asks.
+        hand.press(Words.done.text)
+        hand.answer(Words.endsTitle.text, Words.cancel, says: Words.endsText.text)
+        hand.expect(Words.networkNow.text)
+        hand.check(hand.model.report.isSending, "It has ended although somebody has said no")
+        hand.press(Words.done.text)
+        hand.answer(Words.endsTitle.text, Words.changeButton)
+        hand.check(
+            hand.value(.name) == "Hall" && hand.model.draft.onlyListens, "The settings are not as they were")
+        hand.expect(Words.onlyListensHere.text)
+        // «More» is still open: somebody came from there. The next time it is closed again.
+        hand.expect(Words.networksTitle.text)
+        hand.press(Words.cancel.text)
+        hand.wait("It still sends") { $0.isRefusedHere }
+        hand.click(Words.changeSettings.text, .word)
+        hand.expect(Words.more.text)
+        hand.check(!hand.isThere(Words.networksTitle.text), "«More» is open from the beginning")
+        hand.press(Words.cancel.text)
+        hand.end()
     }
 
     /// Whoever clicks on something that is open wants to close it, whenever macOS says that it has closed.

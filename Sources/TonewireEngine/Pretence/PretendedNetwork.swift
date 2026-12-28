@@ -61,13 +61,16 @@ public final class PretendedNetwork: Sendable {
 
     // MARK: - Going out
 
-    @Sendable public func open(_ interface: String) -> any StreamOutlet {
+    @Sendable public func open(_ interface: String) -> any StreamOutlet { open(interface) { true } }
+
+    /// `isAllowed`: whether anything may go out where this computer is.
+    func open(_ interface: String, _ isAllowed: @escaping @Sendable () -> Bool) -> any StreamOutlet {
         let number = change { content in
             content.outlets += 1
             content.open.insert(content.outlets)
             return content.outlets
         }
-        return Outlet(network: self, number: number, interface: interface)
+        return Outlet(network: self, number: number, interface: interface, isAllowed: isAllowed)
     }
 
     private final class Outlet: StreamOutlet {
@@ -83,8 +86,14 @@ public final class PretendedNetwork: Sendable {
         private let interface: String
         private let lines = Mutex<[Line]>([])
 
-        init(network: PretendedNetwork, number: Int, interface: String) {
+        private let isAllowed: @Sendable () -> Bool
+
+        init(
+            network: PretendedNetwork, number: Int, interface: String,
+            isAllowed: @escaping @Sendable () -> Bool
+        ) {
             (self.network, self.number, self.interface) = (network, number, interface)
+            self.isAllowed = isAllowed
         }
 
         func begin(_ stream: OwnStream, from source: any BlockSource) -> Bool {
@@ -102,8 +111,14 @@ public final class PretendedNetwork: Sendable {
         }
 
         var status: [UInt64: SendingStatus] {
-            let (network, now) = (network.now, network.time())
+            let (network, now, isAllowed) = (network.now, network.time(), isAllowed())
             return lines.withLock { lines in
+                guard isAllowed else {
+                    // Whoever may go on later begins from the start.
+                    for i in lines.indices { (lines[i].since, lines[i].isSending) = (now, false) }
+                    return Dictionary(
+                        uniqueKeysWithValues: lines.map { ($0.stream.id, SendingStatus(state: .notAllowed)) })
+                }
                 for i in lines.indices { Self.goOn(&lines[i], network, now) }
                 return Dictionary(
                     uniqueKeysWithValues: lines.map { ($0.stream.id, Self.status($0, network)) })

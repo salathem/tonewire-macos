@@ -252,10 +252,14 @@ private final class Blocks {
         let sender = /\b(StreamSender|SendSocket|Transmission|NetworkOutlet|TonewireCard)\(|\bsendto\(/
         // A clock in a real network could stop the sound of a whole hall, and a real sound card could be in
         // use.
-        let real = /\b(NetworkRoom|NetworkClockLeader)\(|(SystemCue|SystemClocks|CuePlayer)\(\)|SystemOutputD/
+        let real = [
+            /\bNetworkRoom\((?!watch:)|\bNetworkClockLeader\(|\bSystemDesk\(device:/,
+            /\b(?:SystemCue|CuePlayer)\(\)|SystemOutputD/,
+        ]
         for (name, text) in try code(".") {
             #expect((text.firstMatch(of: sender) != nil) == ["EngineLoopback"].contains(name), "\(name)")
-            #expect(text.firstMatch(of: real) == nil || name == "CardSoundTests", "\(name)")
+            #expect(
+                name == "CardSoundTests" || real.allSatisfy { text.firstMatch(of: $0) == nil }, "\(name)")
         }
     }
 }

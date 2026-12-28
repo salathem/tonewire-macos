@@ -14,16 +14,43 @@ struct SetupPage: View {
 
     init(model: AppModel, isFirst: Bool, showsMore: Bool = false) {
         (self.model, self.isFirst) = (model, isFirst)
-        _part = State(initialValue: showsMore ? .more : nil)
+        _part = State(initialValue: showsMore || model.comesFromMore ? .more : nil)
     }
 
     var body: some View {
+        VStack(alignment: .leading, spacing: 13) {
+            // Usually all of it fits. With everything open it would be too high for a small screen.
+            AtMost(height: Look.highestPage - 2 * Look.margin - 40) {
+                ScrollView { form }.scrollBounceBehavior(.basedOnSize)
+            }
+            HStack {
+                Spacer()
+                if !isFirst {
+                    Button(Words.cancel.text) { model.cancelChange() }.keyboardShortcut(.cancelAction)
+                }
+                Button(Words.done.text) { model.finish() }.keyboardShortcut(.defaultAction)
+                    .disabled(model.draft.setup == nil)
+            }
+        }
+        .padding(Look.margin)
+        .task {
+            // Somebody may plug in the cable only now.
+            while !Task.isCancelled {
+                await model.searchInterfaces()
+                try? await Task.sleep(for: .seconds(2))
+            }
+        }
+        // A wrong address must not hide.
+        .onChange(of: model.draft.hasWrongAddress) { if $1 { part = .more } }
+    }
+
+    private var form: some View {
         VStack(alignment: .leading, spacing: 13) {
             VStack(alignment: .leading, spacing: 5) {
                 Text(isFirst ? Words.setupTitle.text : Words.setupChangeTitle.text).font(.title2.bold())
                 if isFirst { HintText(text: Words.setupIntro.text) }
                 if isFirst, model.hasLostSetup { WarningText(text: Words.setupLost.text) }
-                if !model.report.hasCard { WarningText(text: Words.setupCardMissing.text) }
+                if !model.facts.hasCard { WarningText(text: Words.setupCardMissing.text) }
             }
 
             line(.name) {
@@ -63,7 +90,9 @@ struct SetupPage: View {
             }
             VStack(alignment: .leading, spacing: 5) {
                 Toggle(Words.onlyListens.text, isOn: $model.draft.onlyListens)
-                if model.draft.onlyListens { HintText(text: Words.onlyListensHelp.text) }
+                if model.draft.onlyListens {
+                    HintText(text: (model.isOnlySilentHere ? Words.onlyListensHere : .onlyListensHelp).text)
+                }
                 if !isFirst { Toggle(Words.startsAtLogin.text, isOn: $model.startsAtLogin) }
             }
 
@@ -77,6 +106,17 @@ struct SetupPage: View {
                         delay(.delayReceiving, SoundDelay.receiving, $model.draft.receiveDelay)
                         HintText(text: Words.delayHelp.text)
                     }
+                    if !isFirst, model.hasNetworks {
+                        Button { model.beginNetworks() } label: {
+                            HStack(spacing: 5) {
+                                Text(Words.networksTitle.text)
+                                Arrow(isDown: false).foregroundStyle(.secondary)
+                                Spacer(minLength: 0)
+                            }
+                            .wideTarget()
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
             }
 
@@ -89,25 +129,8 @@ struct SetupPage: View {
             if isFirst {
                 HintText(text: (model.draft.onlyListens ? Words.setupNetwork : .setupMicrophone).text)
             }
-            HStack {
-                Spacer()
-                if !isFirst {
-                    Button(Words.cancel.text) { model.cancelChange() }.keyboardShortcut(.cancelAction)
-                }
-                Button(Words.done.text) { model.finish() }.keyboardShortcut(.defaultAction)
-                    .disabled(model.draft.setup == nil)
-            }
         }
-        .padding(Look.margin)
-        .task {
-            // Somebody may plug in the cable only now.
-            while !Task.isCancelled {
-                await model.searchInterfaces()
-                try? await Task.sleep(for: .seconds(2))
-            }
-        }
-        // A wrong address must not hide.
-        .onChange(of: model.draft.hasWrongAddress) { if $1 { part = .more } }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func shows(_ one: Part) -> Binding<Bool> {
@@ -130,7 +153,7 @@ struct SetupPage: View {
             VStack(alignment: .leading, spacing: 4) {
                 Toggle(Words.clockGive.text, isOn: $model.givesClock)
                 // Whoever takes the computer elsewhere should know that it is off there.
-                HintText(text: (model.forgetsClock ? Words.clockForgets : .clockHere).text)
+                HintText(text: (model.hasNoRouter ? Words.networkNoRouter : .clockHere).text)
             }
             HintText(text: Words.clockHelp.text)
         }

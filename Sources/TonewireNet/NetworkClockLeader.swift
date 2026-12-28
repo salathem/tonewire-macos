@@ -19,8 +19,8 @@ public protocol PaceSource: Sendable {
 ///
 /// **This is the only file in the package that can send a network clock.** It is made so that it cannot
 /// disturb a network that has one:
-/// - It is off until the user turns it on, and that counts only for the network where they did it
-///   (`NetworkMark`).
+/// - It is off until the user turns it on, and that counts only for the network where they did it. The
+///   `NetworkWatch` knows where that is, and without its `permit` nothing goes out.
 /// - Before anything goes out, it listens for at least twelve seconds. If there is any other clock, it stays
 ///   silent, even if it were the better one, and it stops as soon as one shows up.
 /// - It never leads over Wi-Fi. After every change of the cable or the address, and after sleep, it listens
@@ -30,13 +30,11 @@ public protocol PaceSource: Sendable {
 /// `NetworkClock` on the same interface finds it like all others, and a `StreamSender` names it.
 ///
 /// ```swift
-/// let clock = NetworkClock(interface: "en7")
-/// let leader = NetworkClockLeader(interface: "en7", networks: stored)
-/// let sender = StreamSender(interface: "en7", clock: clock)
-/// clock.start()
+/// let watch = NetworkWatch(interface: "en7", networks: stored, wantsToSend: true)
+/// let leader = NetworkClockLeader(interface: "en7", permit: watch.permit)
 /// leader.start()
 /// // When the user turns the switch on, once per network:
-/// if leader.turnOn() { stored = leader.networks }
+/// watch.giveClock(true)
 /// ```
 public final class NetworkClockLeader: Sendable {
     public enum Status: Equatable, Sendable {
@@ -51,9 +49,10 @@ public final class NetworkClockLeader: Sendable {
         case problem(NetworkProblem)
     }
 
-    /// What is usual. Only tests change more than the first three.
+    /// What is usual. Only tests change more than the first four.
     struct Setup: Sendable {
         var interface: String
+        var permit: SendPermit
         var domain: UInt8 = 0
         var pace: (any PaceSource)?
         /// 224.0.1.129, where every PTPv2 clock sends.
@@ -72,8 +71,6 @@ public final class NetworkClockLeader: Sendable {
         /// `nil`: from the hardware address of the interface.
         var identity: UInt64?
         var look: @Sendable (_ interface: String) -> SendPlace? = SendPlace.now
-        var isWiFi: @Sendable (_ interface: String) -> Bool = SendPlace.isWiFi
-        var mark: @Sendable (_ interface: String) -> NetworkMark = NetworkMark.now
         var open: Reception.Open = NetworkClock.openSocket
         /// How long the computer has slept since it was switched on. The clock we use stands still then.
         var slept: @Sendable () -> Int64 = {
@@ -81,18 +78,8 @@ public final class NetworkClockLeader: Sendable {
         }
         /// In nanoseconds since 1970. It is only asked for a time to begin with.
         var timeOfDay: @Sendable () -> Int64 = { Int64(clock_gettime_nsec_np(CLOCK_REALTIME)) }
-    }
-
-    private struct Content {
-        /// Where it is turned on.
-        var networks: Set<String>
-        /// Where we are. `nil`: in no network that it could lead.
-        var here: NetworkMark?
-        /// It is turned on in a network that nobody can recognise. That is over as soon as anything changes.
-        var isOnForNow = false
-        var status = Status.off
-
-        var isOn: Bool { here != nil && (isOnForNow || here?.id.map(networks.contains) ?? false) }
+        /// Only for tests: gets a copy of the time whenever it goes on. It cannot change anything.
+        var showTime: (@Sendable (LeaderTime) -> Void)?
     }
 
     private final class Run: Sendable {
@@ -102,70 +89,33 @@ public final class NetworkClockLeader: Sendable {
 
     /// The thread holds on to this, but not to the leader itself.
     private final class Shared: Sendable {
-        let content: Mutex<Content>
+        let status = Mutex(Status.off)
         let run = Mutex<Run?>(nil)
         let waker = Waker()
-        init(_ networks: Set<String>) { content = Mutex(Content(networks: networks)) }
-
-        var isOn: Bool { content.withLock(\.isOn) }
     }
 
     private let setup: Setup
-    private let shared: Shared
+    private let shared = Shared()
 
-    /// Does nothing until `start` is called, and then only looks where it is, until somebody has turned it
-    /// on.
+    /// Does nothing until `start` is called, and nothing goes out before the `permit` allows it.
     ///
     /// - Parameters:
-    ///   - interface: The same one as for the `NetworkClock` and the `StreamSender`, for example `en7`.
+    ///   - interface: The same one as for the `NetworkWatch`, for example `en7`.
+    ///   - permit: Of that watch. Leading the clock has a permission of its own, see
+    ///     `NetworkWatch.giveClock`.
     ///   - domain: 0 to 127, the same one as for the `NetworkClock`.
-    ///   - networks: What `networks` was the last time. Empty: it is off everywhere.
     ///   - pace: Runs as fast as this. `nil`: as the clock of this computer.
     public convenience init(
-        interface: String, domain: UInt8 = 0, networks: Set<String> = [], pace: (any PaceSource)? = nil
+        interface: String, permit: SendPermit, domain: UInt8 = 0, pace: (any PaceSource)? = nil
     ) {
-        self.init(Setup(interface: interface, domain: domain, pace: pace), networks: networks)
+        self.init(Setup(interface: interface, permit: permit, domain: domain, pace: pace))
     }
 
-    init(_ setup: Setup, networks: Set<String> = []) {
-        self.setup = setup
-        shared = Shared(networks)
-    }
+    init(_ setup: Setup) { self.setup = setup }
 
     deinit { stop() }
 
-    // MARK: - The switch
-
-    /// Turns it on in the network where we are now. `false`: there is none at the moment, and the status says
-    /// why.
-    @discardableResult public func turnOn() -> Bool {
-        defer { shared.waker.wake() }
-        return shared.content.withLock { content in
-            guard let here = content.here else { return false }
-            if let id = here.id { content.networks.insert(id) } else { content.isOnForNow = true }
-            return true
-        }
-    }
-
-    /// Turns it off in the network where we are now. At most one message that is already underway still goes
-    /// out.
-    public func turnOff() {
-        shared.content.withLock { content in
-            content.isOnForNow = false
-            if let id = content.here?.id { content.networks.remove(id) }
-        }
-        shared.waker.wake()
-    }
-
-    /// Where it is turned on. Store it whenever somebody has used the switch, and give it back the next time.
-    /// Nobody can read in it which networks these are.
-    public var networks: Set<String> { shared.content.withLock(\.networks) }
-
-    /// `false`: nobody can recognise this network, because it has no router. Then turning it on only lasts
-    /// until the cable or the address changes, the computer sleeps or the program ends.
-    public var canBeRemembered: Bool { shared.content.withLock { $0.here?.id != nil } }
-
-    public var status: Status { shared.content.withLock(\.status) }
+    public var status: Status { shared.status.withLock(\.self) }
 
     // MARK: - Running
 
@@ -180,13 +130,12 @@ public final class NetworkClockLeader: Sendable {
                 new.isFinished.store(true, ordering: .releasing)
             }
             if error == 0 { run = new } else {
-                shared.content.withLock { $0.status = .problem(NetworkProblem(number: error)) }
+                shared.status.withLock { $0 = .problem(NetworkProblem(number: error)) }
             }
         }
     }
 
-    /// When it returns, nothing goes out any more. That takes up to a fifth of a second. `networks` stays as
-    /// it is.
+    /// When it returns, nothing goes out any more. That takes up to a fifth of a second.
     public func stop() {
         shared.run.withLock { run in
             guard let old = run else { return }
@@ -194,14 +143,13 @@ public final class NetworkClockLeader: Sendable {
             shared.waker.wake()
             while !old.isFinished.load(ordering: .acquiring) { usleep(500) }
             run = nil
-            shared.content.withLock { ($0.here, $0.isOnForNow, $0.status) = (nil, false, .off) }
+            shared.status.withLock { $0 = .off }
         }
     }
 
     // MARK: - The thread
 
     private static let lookAgainAfter = FrameTime.second / 2
-    private static let askForWiFiAfter = 5 * FrameTime.second
     private static let tryAgainAfter = 2 * FrameTime.second
     /// If the computer was busy with something else while a `Sync` went out, nobody knows when that was.
     private static let longestCall: Int64 = 200_000
@@ -213,8 +161,11 @@ public final class NetworkClockLeader: Sendable {
     private struct Line {
         let ears: [GroupSocket]
         private let targets: [sockaddr_in]
+        private let ticket: SendPermit.Ticket
 
-        init(_ setup: Setup, on interface: UInt32) throws(GroupSocket.Failure) {
+        init(
+            _ setup: Setup, on interface: UInt32, with ticket: SendPermit.Ticket
+        ) throws(GroupSocket.Failure) {
             var ears: [GroupSocket] = []
             do throws(GroupSocket.Failure) {
                 for port in setup.ports {
@@ -227,7 +178,7 @@ public final class NetworkClockLeader: Sendable {
                 for ear in ears { ear.close() }
                 throw error
             }
-            self.ears = ears
+            (self.ears, self.ticket) = (ears, ticket)
             targets = setup.ports.map { GroupSocket.address(in_addr(s_addr: setup.group.bigEndian), $0) }
         }
 
@@ -259,6 +210,8 @@ public final class NetworkClockLeader: Sendable {
 
         /// 0: it is on its way. Otherwise the number of the system.
         func send(_ bytes: [UInt8], isEvent: Bool) -> Int32 {
+            // The cable may have come into another network a moment ago, or the computer was asleep.
+            guard ticket.isValid else { return ENETDOWN }
             let which = isEvent ? 0 : 1
             var target = targets[which]
             return withUnsafePointer(to: &target) {
@@ -282,13 +235,10 @@ public final class NetworkClockLeader: Sendable {
     private struct Desk {
         // Where we are.
         var place: SendPlace?
-        var mark: NetworkMark?
-        var isWiFi = false
-        var askedForWiFi: Int64 = 0
+        /// `nil`: it may not lead here.
+        var ticket: SendPermit.Ticket?
         var looked: Int64?
         var slept: Int64
-        /// Why it cannot work here at all.
-        var obstacle: NetworkProblem? = .noInterface
 
         // What is open. All three are there or none.
         var line: Line?
@@ -324,9 +274,9 @@ public final class NetworkClockLeader: Sendable {
             details.deallocate()
         }
         while !run.isClosing.load(ordering: .relaxed) {
-            noticeSleep(&desk, setup, shared)
-            lookAround(&desk, setup, shared)
-            if shared.isOn { open(&desk, setup) } else { desk.close() }
+            noticeSleep(&desk, setup)
+            lookAround(&desk, setup)
+            open(&desk, setup)
             guard desk.line != nil else {
                 tell(desk, setup, shared)
                 shared.waker.wait(atMost: 200)
@@ -334,7 +284,8 @@ public final class NetworkClockLeader: Sendable {
             }
             hear(&desk, setup, packet, details)
             // While it was waiting, somebody may have used the switch, or the computer may have slept.
-            guard shared.isOn, !run.isClosing.load(ordering: .relaxed), !noticeSleep(&desk, setup, shared)
+            guard setup.permit.ticket(for: .clock)?.connection == desk.ticket?.connection,
+                  !run.isClosing.load(ordering: .relaxed), !noticeSleep(&desk, setup)
             else { continue }
             desk.election?.look(at: HostClock.now)
             say(&desk, setup)
@@ -345,64 +296,44 @@ public final class NetworkClockLeader: Sendable {
     // MARK: Where are we?
 
     /// `true`: everything begins anew. Nobody knows where the computer has been in the meantime.
-    @discardableResult private static func noticeSleep(
-        _ desk: inout Desk, _ setup: Setup, _ shared: Shared
-    ) -> Bool {
+    @discardableResult private static func noticeSleep(_ desk: inout Desk, _ setup: Setup) -> Bool {
         let slept = setup.slept()
         guard slept - desk.slept > FrameTime.second / 2 else { return false }
         // The time of the network has gone on.
         desk.time?.skip(slept - desk.slept)
-        (desk.slept, desk.known, desk.looked, desk.place, desk.mark) = (slept, nil, nil, nil, nil)
-        startOver(&desk, shared)
+        (desk.slept, desk.known, desk.looked, desk.place) = (slept, nil, nil, nil)
+        startOver(&desk)
         return true
     }
 
-    private static func startOver(_ desk: inout Desk, _ shared: Shared) {
+    private static func startOver(_ desk: inout Desk) {
         desk.close()
         (desk.problem, desk.nextAttempt) = (nil, 0)
-        shared.content.withLock { ($0.here, $0.isOnForNow) = (nil, false) }
     }
 
-    private static func lookAround(_ desk: inout Desk, _ setup: Setup, _ shared: Shared) {
+    private static func lookAround(_ desk: inout Desk, _ setup: Setup) {
+        let ticket = setup.permit.ticket(for: .clock)
+        if ticket?.connection != desk.ticket?.connection {
+            desk.ticket = ticket
+            startOver(&desk)
+        }
         let now = HostClock.now
         guard desk.looked.map({ now - $0 >= lookAgainAfter }) ?? true else { return }
         desk.looked = now
+        // The same name may stand for another adapter now.
         let place = setup.look(setup.interface)
-        var mark = place?.address == nil ? nil : setup.mark(setup.interface)
-        // Without a cable there is no network, even if the system still remembers the address.
-        if mark?.isLinked != true { mark = nil }
-        var isRecognised = false
-        if place == desk.place, let old = desk.mark, let new = mark, old.id != new.id {
-            // It is still the same cable. If only the router does not answer for a while, it is still the
-            // same network. And if macOS has only just found out which one it is, then it was that one all
-            // the time.
-            if new.id == nil { mark = old } else { isRecognised = old.id == nil }
-        }
-        if place != desk.place || mark != desk.mark, !isRecognised {
-            startOver(&desk, shared)
-            desk.askedForWiFi = 0
-        }
-        (desk.place, desk.mark) = (place, mark)
-        if place != nil, desk.askedForWiFi == 0 || now - desk.askedForWiFi >= askForWiFiAfter {
-            (desk.isWiFi, desk.askedForWiFi) = (setup.isWiFi(setup.interface), now)
-        }
-        desk.obstacle = place == nil ? .noInterface : mark == nil ? .noAddress : desk.isWiFi ? .wiFi : nil
-        if desk.obstacle != nil { desk.close() }
-        shared.content.withLock { content in
-            content.here = desk.obstacle == nil ? mark : nil
-            guard isRecognised, content.isOnForNow, let id = mark?.id else { return }
-            content.networks.insert(id)
-            content.isOnForNow = false
-        }
+        guard place != desk.place else { return }
+        desk.place = place
+        startOver(&desk)
     }
 
     private static func open(_ desk: inout Desk, _ setup: Setup) {
         let now = HostClock.now
-        guard desk.line == nil, desk.obstacle == nil, now >= desk.nextAttempt, let place = desk.place
+        guard desk.line == nil, now >= desk.nextAttempt, let ticket = desk.ticket, let place = desk.place
         else { return }
         desk.nextAttempt = now + tryAgainAfter
         do throws(GroupSocket.Failure) {
-            desk.line = try Line(setup, on: place.interface)
+            desk.line = try Line(setup, on: place.interface, with: ticket)
         } catch { return desk.problem = NetworkProblem(sending: error.number) }
         // Without a hardware address any name will do, as long as nobody else has it.
         let identity = setup.identity ?? place.hardwareAddress.flatMap(Self.identity)
@@ -501,6 +432,7 @@ public final class NetworkClockLeader: Sendable {
         } ?? LeaderTime(at: now, showing: setup.timeOfDay() + 37 * FrameTime.second)
         time.advance(to: now, aim: setup.pace?.speed ?? 0)
         desk.time = time
+        setup.showTime?(time)
         desk.syncs &+= 1
         now = HostClock.now
         guard isFine(line.send(writer.sync(desk.syncs, at: time.time(at: now)), isEvent: true), &desk)
@@ -532,16 +464,8 @@ public final class NetworkClockLeader: Sendable {
         case .following: .following(desk.election?.other.flatMap { name($0.identity) })
         case .leading: name(desk.writer?.sender.clock ?? 0).map(Status.leading)
         }
-        shared.content.withLock { content in
-            if let obstacle = desk.obstacle {
-                // Whoever has never turned it on does not want to hear about it.
-                content.status = content.networks.isEmpty ? .off : .problem(obstacle)
-            } else if !content.isOn {
-                content.status = .off
-            } else {
-                let first = Status.listening(secondsLeft: left(now + setup.listenFor + setup.introduceFor))
-                content.status = desk.problem.map(Status.problem) ?? status ?? first
-            }
-        }
+        let first = Status.listening(secondsLeft: left(now + setup.listenFor + setup.introduceFor))
+        let new = desk.ticket == nil ? .off : desk.problem.map(Status.problem) ?? status ?? first
+        shared.status.withLock { $0 = new }
     }
 }

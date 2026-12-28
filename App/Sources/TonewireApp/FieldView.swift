@@ -17,8 +17,12 @@ struct FieldView: View {
                 .buttonStyle(.plain)
                 .detailsPopover(model, .side(content.side))
                 .accessibilityLabel(content.title)
-                .accessibilityValue(([content.delay] + second).joined(separator: ", "))
+                .accessibilityValue(
+                    content.question ?? ([content.delay] + second).joined(separator: ", "))
                 .accessibilityHint(Words.detailsHint.text)
+                .overlay(alignment: .topLeading) {
+                    if content.question != nil { AnswerButtons(model: model).offset(y: Look.answerTop) }
+                }
             ForEach(content.rows, id: \.lowerBound) {
                 ChannelRow(model: model, content: content, channels: $0)
             }
@@ -36,8 +40,10 @@ struct FieldView: View {
             }
             .frame(height: Look.titleHeight)
             VStack(alignment: .leading, spacing: 2) {
-                Text(content.delay)
-                if let reason = content.reason {
+                Text(content.question ?? content.delay)
+                    .foregroundStyle(content.question == nil ? .quiet : .primary)
+                // Both buttons lie there, above all of this.
+                if content.question != nil { Text(verbatim: " ") } else if let reason = content.reason {
                     Text(reason).foregroundStyle(content.lamp == .orange ? Color(Look.orange) : .quiet)
                 } else { counts }
             }
@@ -56,6 +62,27 @@ struct FieldView: View {
             ForEach(Array(content.counts.enumerated()), id: \.offset) { i, count in
                 Text(verbatim: i > 0 ? " · " : "")
                 Text(count.text).foregroundStyle(count.isNew ? Color(Look.orange) : .quiet)
+            }
+        }
+    }
+}
+
+/// Whether sound may go out in this network.
+struct AnswerButtons: View {
+    let model: AppModel
+
+    var body: some View {
+        HStack(spacing: 5) {
+            ForEach([true, false], id: \.self) { sends in
+                Button { model.answer(sends: sends) } label: {
+                    Text((sends ? Words.askYes : .askNo).text)
+                        .font(.system(size: 10.5, weight: .medium)).lineLimit(1)
+                        .foregroundStyle(sends ? .white : .primary)
+                        .padding(.horizontal, 8).frame(height: Look.answerHeight)
+                        .background(Color(sends ? Look.blue : Look.button), in: .rect(cornerRadius: 5))
+                        .contentShape(.rect)
+                }
+                .buttonStyle(.plain)
             }
         }
     }
@@ -127,6 +154,7 @@ private struct BarView: View {
         switch bar.kind {
         case .add: Words.addStream.text
         case .turnOn: Words.turnSendingOn.text
+        case .allowHere: Words.sendHere.text
         default: nil
         }
     }
@@ -163,10 +191,13 @@ private struct BarView: View {
         .background(
             bar.health == .problem ? Color(Look.orange).opacity(0.18) : Color(Look.button),
             in: .rect(cornerRadius: Look.barCorner))
+        .opacity(bar.health == .off ? Look.pale : 1)
     }
 
     @ViewBuilder private var sign: some View {
-        if bar.health == .problem || channels > 3 {
+        if bar.health == .off {
+            Circle().fill(.quiet).frame(width: 6, height: 6)
+        } else if bar.health == .problem || channels > 3 {
             Image(systemName: bar.health.symbol).font(.system(size: 10)).foregroundStyle(bar.health.color)
         } else { Circle().fill(bar.health.color).frame(width: 6, height: 6) }
     }
@@ -240,7 +271,7 @@ extension FieldContent.Bar.Health {
     var color: Color {
         switch self {
         case .fine: Color(Look.green)
-        case .waiting: .quiet
+        case .waiting, .off: .quiet
         case .problem: Color(Look.orange)
         }
     }
@@ -249,6 +280,7 @@ extension FieldContent.Bar.Health {
         switch self {
         case .fine: "checkmark.circle.fill"
         case .waiting: "hourglass"
+        case .off: "circle.dashed"
         case .problem: "exclamationmark.triangle.fill"
         }
     }

@@ -26,12 +26,16 @@ struct Explanation: Equatable {
             case .green: report.setup?.sends == false
                 ? say(.greenListeningTitle, .greenListeningText) : say(.greenTitle, .greenText)
             case .yellow: say(.yellowTitle, .yellowText)
+            case .off: say(.refusedHere, .refusedText)
             case .orange(let reason):
                 switch reason {
                 case .notSetUp: say(.notSetUpTitle, .notSetUpText)
                 case .preparing: say(.preparingTitle, .preparingText)
                 case .checkingAddress: say(.checkingAddressTitle, .checkingAddressText)
                 case .checkingStreams: say(.checkingStreamsTitle, .checkingStreamsText)
+                case .recognisingNetwork: say(.recognisingTitle, .recognisingText)
+                case .unknownNetwork: say(.askTitle, .askText)
+                case .noNetworkAddress: say(.noAddressTitle, .noAddressText)
                 case .cardNotInstalled: say(.cardNotInstalledTitle, .cardNotInstalledText)
                 case .cardNotLoaded: say(.cardNotLoadedTitle, .cardNotLoadedText)
                 case .cardOutdated: say(.cardOutdatedTitle, .cardOutdatedText)
@@ -87,6 +91,7 @@ struct Explanation: Equatable {
         case .otherChannels(let count): Words.incomingOtherChannels.with(count, report.stream.channels)
         case .otherRate(let rate): Words.incomingOtherRate.with(kiloHertz(rate))
         case .network(let problem): explain(problem, "").title + "."
+        case .noNetworkAddress: Words.noAddressTitle.text + "."
         case .card: Words.incomingCard.text
         case .tooFewInputs(let room): Words.incomingTooFewInputs.with(room, report.stream.channels)
         case .refused(let refusal, let channels):

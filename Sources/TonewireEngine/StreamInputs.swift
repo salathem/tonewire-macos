@@ -45,8 +45,8 @@ public final class StreamInputs: BlockSink {
     let channels: Int
     /// By timeline, and by slot. Each of them is only made when somebody needs it, because it has to have
     /// room for half a second.
-    private let shared = InlineArray<8, AtomicLazyReference<NetworkToCard>> { _ in AtomicLazyReference() }
-    private let alone = InlineArray<8, AtomicLazyReference<NetworkToCard>> { _ in AtomicLazyReference() }
+    private let shared = InlineArray<8, LazyBuffer> { _ in LazyBuffer() }
+    private let alone = InlineArray<8, LazyBuffer> { _ in LazyBuffer() }
 
     // For the threads of the network and of the card.
     /// By slot: which inputs those with a buffer of their own fill. The first input times 256, plus how many.

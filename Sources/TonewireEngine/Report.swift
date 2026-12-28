@@ -40,6 +40,10 @@ public struct Report: Equatable, Sendable {
     public var isCardOutdated = false
     /// The card runs as fast as the network or another device, not as this computer.
     public var isCardLed = false
+    /// In which network this computer is, and whether sound may go out there. `nil`: nobody knows it yet.
+    public var place: NetworkWatch.Status?
+    /// The cable is in, but nobody has given this computer an address for long.
+    public var lacksAddress = false
     /// Everything that somebody has chosen to hear, by its inputs.
     public var incoming: [IncomingReport] = []
     /// How late what goes out is because of this computer, in nanoseconds: from the moment a program plays it
@@ -83,6 +87,8 @@ public enum Light: Equatable, Sendable {
     case yellow
     /// It does not work, for exactly this reason.
     case orange(Reason)
+    /// Nothing goes out in this network, because somebody wants it that way, and nothing comes in either.
+    case off
 }
 
 /// Why no sound comes out at the other end. If there are several reasons, the first one that somebody can do
@@ -93,6 +99,12 @@ public enum Reason: Equatable, Sendable {
     case preparing
     /// It listens for twelve seconds whether somebody else is at this address.
     case checkingAddress
+    /// It is not certain yet in which network this computer is. Until then nothing goes out.
+    case recognisingNetwork
+    /// Nobody has decided yet whether sound may go out in this one.
+    case unknownNetwork
+    /// The cable is in, but nobody gives this computer an address.
+    case noNetworkAddress
     /// It looks at the first packets. Until it is certain what is in them, nobody hears them.
     case checkingStreams
 
@@ -121,7 +133,9 @@ public enum Reason: Equatable, Sendable {
     case incoming(name: String, IncomingState)
 
     /// It goes on by itself in a moment.
-    public var isWaiting: Bool { [.preparing, .checkingAddress, .checkingStreams].contains(self) }
+    public var isWaiting: Bool {
+        [.preparing, .checkingAddress, .checkingStreams, .recognisingNetwork].contains(self)
+    }
 }
 
 /// A stream from the network, and how it is doing.
@@ -168,6 +182,8 @@ public enum IncomingState: Equatable, Sendable {
     case refused(Incoming.Refusal, channels: Int)
     /// From our side something is in the way.
     case network(NetworkProblem)
+    /// The same as the `Reason`.
+    case noNetworkAddress
     /// It would play, but the card does not take it.
     indirect case card(Reason)
     /// It plays, but only so many of its channels have room on the card.

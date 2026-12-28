@@ -13,11 +13,12 @@ import TonewireTestSupport
 /// card that does not exist, and real packets and announcements over the loopback interface.
 @Suite(.serialized) struct RoundTripTests {
     /// A computer with the app on it.
-    private final class Computer {
+    final class Computer {
         let folder = TestFolder()
         let card = PretendedCard()
         let network: LoopbackNetwork
-        let clocks: any EngineClocks
+        let desk: SystemDesk?
+        let cue: SystemCue?
         let thread: CardThread
         private(set) var engine: Engine
 
@@ -25,7 +26,7 @@ import TonewireTestSupport
         /// so many channels.
         init(
             _ network: LoopbackNetwork, _ name: String, group: Int?, channels: Int, most: Int? = nil,
-            clocks: any EngineClocks = NoClocks(), playing sound: CardThread.Sound? = nil,
+            desk: SystemDesk? = nil, cue: SystemCue? = nil, playing sound: CardThread.Sound? = nil,
             expecting: @escaping @Sendable (Int) -> Float = { Float(CardThread.value($0)) }
         ) throws {
             var setup = Setup.test(
@@ -36,8 +37,8 @@ import TonewireTestSupport
             try folder.store.save(setup)
             card.change { $0.driver = CardState.Driver(name: name, channels: channels) }
             thread = CardThread(card, channels: most ?? channels, playing: sound, expecting: expecting)
-            engine = Engine(folder.store, network.parts(card, clocks))
-            (self.network, self.clocks) = (network, clocks)
+            engine = Engine(folder.store, network.parts(card, desk, cue))
+            (self.network, self.desk, self.cue) = (network, desk, cue)
             engine.start()
         }
 
@@ -51,7 +52,7 @@ import TonewireTestSupport
 
         /// Like after a restart of the computer: everything it knows is in its files.
         func startAgain() {
-            engine = Engine(folder.store, network.parts(card, clocks))
+            engine = Engine(folder.store, network.parts(card, desk, cue))
             engine.start()
         }
 
@@ -132,7 +133,9 @@ import TonewireTestSupport
         #expect(seconds > 1 && seconds < 2.5 && Interruption.receiving == .moment)
     }
 
-    @Test("Another program has the ports of the clock for itself alone: what comes in plays all the same")
+    @Test(
+        "Another program has the ports of the clock for itself alone: sending and receiving work all the same"
+    )
     func clockPortsTaken() throws {
         let network = LoopbackNetwork()
         let taken = network.takeClockPorts()
@@ -141,26 +144,27 @@ import TonewireTestSupport
             if isTaken { taken.forEach { close($0) } }
             isTaken = false
         }
-        let clocks = network.clocks()
-        let listener = try Computer(network, "Here", group: nil, channels: 2, clocks: clocks)
+        let desk = network.desk()
+        let one = try Computer(network, "Here", group: 100, channels: 2, desk: desk)
         let talker = try Computer(network, "There", group: 1, channels: 2)
         network.startClock()
         defer {
-            [listener, talker].forEach { $0.end() }
+            [one, talker].forEach { $0.end() }
             giveBack()
             network.close()
         }
-        try listener.choose(["There"])
-        #expect(until { listener.states == [.playing] && listener.thread.isRight(for: 0.1) })
+        #expect(until { desk.answer(sends: true) })
+        try one.choose(["There"])
+        #expect(until { one.states == [.playing] && one.engine.report.isSending })
+        #expect(until { one.thread.isRight(for: 0.1) })
         usleep(500_000)
-        #expect(listener.thread.isRight(for: 3), "\(listener.thread.inputs(2))")
-        let report = listener.engine.report
-        #expect(report.light == .green && report.incoming[0].lost == 0, "\(report)")
-        #expect(clocks.status == ClockStatus() && clocks.lead(at: HostClock.now) == nil)
-        // As soon as the ports are free, everybody follows the clock. The one who sends begins anew for that.
+        #expect(one.thread.isRight(for: 3), "\(one.thread.inputs(2))")
+        let report = one.engine.report
+        #expect(report.light == .yellow && report.incoming[0].lost == 0, "\(report)")
+        #expect(desk.status.source == .computer && desk.lead(at: HostClock.now) == nil)
+        // As soon as the ports are free, it follows the clock.
         giveBack()
-        #expect(until { clocks.status.source == .network && talker.engine.report.light == .green })
-        #expect(until { listener.thread.isRight(for: 1) } && listener.engine.report.light == .green)
+        #expect(until { desk.status.source == .network && one.engine.report.light == .green })
     }
 
     @Test("Three devices. The one in the middle goes and comes back, and then begins again somewhere else")
@@ -519,7 +523,7 @@ import TonewireTestSupport
 }
 
 /// Without giving away the thread. `false`: it took too long.
-private func until(_ seconds: Double = 12, _ isTrue: () -> Bool) -> Bool {
+func until(_ seconds: Double = 12, _ isTrue: () -> Bool) -> Bool {
     let end = HostClock.now + Int64(seconds * 1e9)
     while !isTrue() {
         if HostClock.now > end { return false }

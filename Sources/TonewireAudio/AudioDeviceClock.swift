@@ -17,8 +17,8 @@ import TonewireNet
 /// let device = AudioDeviceClock(uid: storedUID)      // `nil`: none
 /// device.start()
 /// // For a network clock of our own, and for our own streams as long as there is no network clock:
-/// let leader = NetworkClockLeader(interface: "en7", networks: stored, pace: device)
-/// let sender = StreamSender(interface: "en7", clock: clock, pace: device)
+/// let leader = NetworkClockLeader(interface: "en7", permit: watch.permit, pace: device)
+/// let sender = StreamSender(interface: "en7", permit: watch.permit, clock: watch.clock, pace: device)
 /// // To choose from:
 /// for card in AudioDeviceClock.devices { print(card.name) }
 /// device.choose(card.uid)                            // and store it
@@ -115,9 +115,16 @@ public final class AudioDeviceClock: PaceSource, Sendable {
     public var status: Status { content.withLock(\.status) }
     public var chosen: String? { content.withLock(\.chosen) }
 
-    /// Another card, or none. The old one is let go at once.
+    /// Another card, or none. The old one is let go at once, and nothing that is known about it is ever shown
+    /// as if it belonged to the new one. The same one again changes nothing.
     public func choose(_ uid: String?) {
-        content.withLock { $0.chosen = uid }
+        let isNew = content.withLock { content in
+            guard uid != content.chosen else { return false }
+            (content.chosen, content.status) = (uid, content.isRunning && uid != nil ? .measuring : .off)
+            value.store(.nan, ordering: .relaxed)
+            return true
+        }
+        guard isNew else { return }
         queue.async { [weak self] in self?.work() }
     }
 
@@ -163,8 +170,12 @@ public final class AudioDeviceClock: PaceSource, Sendable {
         } else {
             desk.status = .off
         }
-        value.store(desk.estimator?.speed ?? .nan, ordering: .relaxed)
-        content.withLock { $0.status = desk.status }
+        content.withLock { content in
+            // Somebody has chosen another one in the meantime. This is still about the old one.
+            guard (content.isRunning ? content.chosen : nil) == wanted else { return }
+            value.store(desk.estimator?.speed ?? .nan, ordering: .relaxed)
+            content.status = desk.status
+        }
     }
 
     private func open(_ uid: String, _ now: Int64) {

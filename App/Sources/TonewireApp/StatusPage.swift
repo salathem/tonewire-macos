@@ -79,8 +79,46 @@ private struct CueText: View {
             }
             .foregroundStyle(Color(Look.blueWords))
         } else {
-            Text(model.clockText).foregroundStyle(.quiet).lineLimit(1)
+            ClockLine(line: model.clockLine)
         }
+    }
+}
+
+/// A text with the name of something in it. If there is not enough room, only the name gets shorter:
+/// everything else says what happens with it.
+struct NamedText: Equatable {
+    /// Stands for the name. A name may be anything, also a word of the text, so nobody searches for it.
+    static let place = "\u{FFFC}"
+
+    let before: String
+    let name: String
+    let after: String
+
+    init(_ name: String, in text: String) {
+        guard let place = text.range(of: Self.place) else {
+            (before, self.name, after) = (text, "", "")
+            return
+        }
+        (before, self.name, after) = (
+            String(text[..<place.lowerBound]), name, String(text[place.upperBound...])
+        )
+    }
+
+    var text: String { before + name + after }
+}
+
+private struct ClockLine: View {
+    let line: NamedText
+
+    var body: some View {
+        HStack(spacing: 0) {
+            Text(verbatim: line.before).fixedSize()
+            if !line.name.isEmpty { Text(verbatim: line.name).truncationMode(.tail) }
+            if !line.after.isEmpty { Text(verbatim: line.after).fixedSize() }
+        }
+        .foregroundStyle(.quiet).lineLimit(1).help(line.text)
+        .accessibilityElement(children: .ignore).accessibilityLabel(line.text)
+        .accessibilityAddTraits(.isStaticText)
     }
 }
 

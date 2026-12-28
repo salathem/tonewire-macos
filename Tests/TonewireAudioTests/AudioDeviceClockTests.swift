@@ -115,6 +115,64 @@ private func pause(_ seconds: Double) async { try? await Task.sleep(for: .second
         #expect(await until(1) { cards.inUse == 0 })
     }
 
+    /// Twenty clocks that already know the speed of a card, all at another moment of their work. Everything
+    /// about the cards takes long, so whatever still comes from the old one comes late.
+    @Test("Another card: never the speed or the state of the old one") func neverTheOldOne() async {
+        let slow = PretendedDevices([
+            "one": PretendedDevices.Card(name: "Interface", hangsFor: 0.15, rateTakes: 0.08),
+            "two": PretendedDevices.Card(name: "Headphones", rate: 48_000, millionths: 30, hangsFor: 0.15),
+        ])
+        await withTaskGroup { group in
+            for i in 0..<20 {
+                group.addTask {
+                    let clock = AudioDeviceClock(uid: "one", slow)
+                    clock.start()
+                    #expect(await until(12) { clock.speed != nil })
+                    await pause(Double(i) * 0.013)
+                    // The same one again: nothing happens.
+                    clock.choose("one")
+                    #expect(clock.speed != nil && clock.status != .measuring)
+                    clock.choose("two")
+                    let end = HostClock.now + FrameTime.second
+                    var wrong = 0
+                    while HostClock.now < end {
+                        // It takes four seconds until anything can be known about the new one.
+                        if clock.speed != nil || clock.status != .measuring { wrong += 1 }
+                        await pause(0.001)
+                    }
+                    #expect(wrong == 0, "clock \(i)")
+                    clock.stop()
+                }
+            }
+        }
+        #expect(slow.inUse == 0 && slow.openCount == 40)
+    }
+
+    @Test("Twenty times back and forth, and then the right one") func backAndForth() async throws {
+        let clock = AudioDeviceClock(uid: "one", cards)
+        clock.start()
+        #expect(await until { clock.speed != nil })
+        for i in 0..<20 {
+            let (card, right) = i.isMultiple(of: 2) ? ("two", 30.0) : ("one", -9.3)
+            clock.choose(card)
+            for wait in [0, Double(i % 5) * 0.03] {
+                await pause(wait)
+                // If it comes back so soon that nobody has let go of it yet, its speed is still known.
+                let speed = clock.speed.map { $0 * 1e6 } ?? right
+                #expect(abs(speed - right) < 3 && abs((millionths(clock) ?? right) - right) < 3, "\(i)")
+            }
+        }
+        #expect(await until { clock.speed != nil })
+        let speed = try #require(clock.speed) * 1e6
+        #expect(clock.chosen == "one" && abs(speed + 9.3) < 3)
+        clock.choose(nil)
+        #expect(clock.speed == nil && clock.status == .off)
+        clock.stop()
+        // Without anybody running it there is nothing to measure either.
+        clock.choose("two")
+        #expect(clock.status == .off && cards.inUse == 0)
+    }
+
     @Test("Architecture: asking for the speed takes no memory") func neverAllocates() async {
         let clock = AudioDeviceClock(uid: "two", cards)
         let source: any PaceSource = clock

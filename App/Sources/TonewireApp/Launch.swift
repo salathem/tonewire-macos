@@ -23,10 +23,12 @@ public enum Launch {
         // After a crash macOS only starts the one again that it has started itself.
         if start == .byHand, login.state == .on, only.leave(to: LaunchAgent.start) { exit(0) }
         let memory = UserMemory()
-        let clocks = SystemClocks(device: memory.clockDevice, networks: memory.clockNetworks)
+        let desk = SystemDesk(
+            device: memory.clockDevice, networks: store.loadNetworks(clocks: memory.clockNetworks)
+        ) { try store.save($0) }
         let cue = SystemCue()
-        let engine = Engine(store: store, clocks: clocks, cue: cue)
-        let model = AppModel(engine, login: login, memory: memory, cue: cue, desk: clocks)
+        let engine = Engine(store: store, desk: desk, cue: cue)
+        let model = AppModel(engine, login: login, memory: memory, cue: cue, desk: desk)
         run(AppDelegate(model, only: only, showsWindow: start != .byLaunchd || hadWindow))
     }
 
@@ -34,10 +36,12 @@ public enum Launch {
         arguments.contains(byLaunchd) ? .byLaunchd : arguments.contains(afterwards) ? .afterwards : .byHand
     }
 
-    static func run(_ delegate: AppDelegate) -> Never {
+    /// `policy`: usually it is not in the Dock.
+    static func run(
+        _ delegate: AppDelegate, _ policy: NSApplication.ActivationPolicy = .accessory
+    ) -> Never {
         let app = NSApplication.shared
-        // Not in the Dock.
-        app.setActivationPolicy(.accessory)
+        app.setActivationPolicy(policy)
         // The application itself does not hold on to it.
         withExtendedLifetime(delegate) {
             app.delegate = delegate

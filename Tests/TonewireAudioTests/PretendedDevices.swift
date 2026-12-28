@@ -62,6 +62,8 @@ final class PretendedDevices: OutputDevices {
         var error: Int32 = 0
         /// Opening and closing take so long.
         var hangsFor = 0.0
+        /// Asking for its rate takes so long.
+        var rateTakes = 0.0
     }
 
     private let cards: Mutex<[String: Card]>
@@ -107,7 +109,10 @@ final class PretendedDevices: OutputDevices {
         init(_ devices: PretendedDevices, _ uid: String) { (self.devices, self.uid) = (devices, uid) }
 
         private var card: Card? { devices.cards.withLock { $0[uid] }.flatMap { $0.isThere ? $0 : nil } }
-        var rate: Double? { card?.rate }
+        var rate: Double? {
+            if let pause = card?.rateTakes, pause > 0 { Thread.sleep(forTimeInterval: pause) }
+            return card?.rate
+        }
 
         func close() {
             guard !isClosing.exchange(true, ordering: .relaxed) else { return }

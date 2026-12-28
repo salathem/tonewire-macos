@@ -53,10 +53,11 @@ import TonewireTestSupport
         let asked: [UInt8] = [0x01, 0x02, 0x00, 0x2C, 0x00, 0x00, 0x00, 0x00, 0, 0, 0, 0, 0, 5, 0x80, 0]
             + [0, 0, 0, 0, 0x00, 0x00, 0x5E, 0x00, 0x53, 0x09, 0x00, 0x00, 0x00, 0x03]
             + [0xAB, 0xCD, 0x01, 0x7F] + [UInt8](repeating: 0, count: 10)
-        let question = try #require(question(asked))
-        #expect(question.sequence == 0xABCD && question.domain == 0)
-        #expect(question.sender == PTPMessage.Sender(clock: identity + 0x8_0000, port: 3))
-        let answer = writer.answer(to: question, received: time)
+        // Another name than the function: Swift 6.2 does not find that otherwise.
+        let first = try #require(question(asked))
+        #expect(first.sequence == 0xABCD && first.domain == 0)
+        #expect(first.sender == PTPMessage.Sender(clock: identity + 0x8_0000, port: 3))
+        let answer = writer.answer(to: first, received: time)
         // Its number, its correction and its name go back unchanged.
         #expect(answer.count == 54 && answer[..<4] == [0x09, 0x02, 0x00, 0x36] && answer[32] == 3)
         #expect(answer[8..<16] == asked[8..<16] && answer[30..<32] == [0xAB, 0xCD])

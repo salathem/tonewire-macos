@@ -17,7 +17,7 @@ private final class LedCard {
     private static let forgets = 10 * FrameTime.second
 
     let card = PretendedCard()
-    let clocks = PretendedClockDesk()
+    let desk = PretendedDesk()
     let worker: Worker
     private let setup: Setup
     private let network: Double
@@ -55,7 +55,7 @@ private final class LedCard {
         worker = Worker(Worker.Parts(
             card: card, openOutlet: pretended.open, openInlet: pretended.listen,
             openSearch: pretended.search,
-            flows: { toNetwork, now in toNetwork.bridge.status(at: now).isPlaying }, clocks: clocks))
+            flows: { toNetwork, now in toNetwork.bridge.status(at: now).isPlaying }, desk: desk))
         card.change { $0.driver = CardState.Driver(name: setup.name, channels: 2, version: 2) }
     }
 
@@ -77,7 +77,7 @@ private final class LedCard {
             if now >= stepDue {
                 stepDue = now + FrameTime.second / 4
                 let source = source(at: now)
-                clocks.change { $0.lead = source }
+                desk.change { $0.lead = source }
                 light = worker.step(at: now, Worker.Wish(setup: setup)).light
             }
             while packetDue <= Double(now) {
@@ -101,7 +101,9 @@ private final class LedCard {
         let frames = card.now.frames[.toNetwork] ?? 256
         while true {
             let length = Double(frames) / 48_000 * 1e9 / (1 + speed / 1e6)
-            guard blockBegin + length + .random(in: 0...200_000, using: &random) <= Double(now) else { return }
+            guard blockBegin + length + .random(in: 0...200_000, using: &random) <= Double(now) else {
+                return
+            }
             let begin = Int64(blockBegin)
             samples.withUnsafeBufferPointer { samples in
                 card.give { toNetwork in

@@ -9,15 +9,16 @@ extension Engine {
     /// It does everything like the real one, but nothing it works with exists.
     public convenience init(
         store: SetupStore, card: PretendedCard, network: PretendedNetwork,
-        clocks: PretendedClockDesk = PretendedClockDesk()
+        desk: PretendedDesk = PretendedDesk()
     ) {
         // Nobody there ever takes the sound, so it cannot be seen whether it goes through.
         self.init(
             store,
             Worker.Parts(
-                card: card, openOutlet: network.open, openInlet: network.listen, openSearch: network.search,
+                card: card, openOutlet: { network.open($0) { desk.maySend } },
+                openInlet: network.listen, openSearch: network.search,
                 flows: { _, _ in card.isOpen },
-                delay: { _, wanted in wanted }, clocks: clocks))
+                delay: { _, wanted in wanted }, desk: desk))
     }
 }
 

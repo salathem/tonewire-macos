@@ -40,7 +40,9 @@ struct ChoicePage: View {
     }
 
     @ViewBuilder private var empty: some View {
-        if let problem = model.searchProblem {
+        if model.report.lacksAddress { WarningText(text: Words.noAddressText.text) } else if
+            let problem = model.searchProblem
+        {
             let interface = model.report.setup?.interfaceTitle ?? ""
             WarningText(text: Explanation.explain(problem, interface).text)
         } else { HintText(text: Words.choiceNone.text) }

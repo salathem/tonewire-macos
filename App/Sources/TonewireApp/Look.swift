@@ -35,6 +35,12 @@ enum Look {
     static let headHeight = 49.0
     static let titleHeight = 17.0
     static let numberHeight = 11.0
+    /// Two buttons in place of the second line. They reach a little into the space below it.
+    static let answerTop = 36.0
+    static let answerHeight = 17.0
+    /// The visible part of the smallest screen that a Mac with this system usually has, without the menu
+    /// bar, the Dock and the title of the window.
+    static let highestPage = 660.0
     /// The settings and the other pages are as wide as the window with eight channels.
     static let pageWidth = windowWidth(8)
     static func outputsWidth(_ channels: Int) -> Double { channels > 8 ? 192 : 119 }

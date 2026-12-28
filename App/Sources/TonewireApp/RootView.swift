@@ -19,6 +19,7 @@ struct RootView: View {
             case .loginQuestion: LoginPage(model: model).frame(width: Look.pageWidth)
             case .status: StatusPage(model: model)
             case .choice: ChoicePage(model: model, showsByHand: showsMore).frame(width: Look.pageWidth)
+            case .networks: NetworksPage(model: model).frame(width: Look.pageWidth)
             }
         }
         .fixedSize(horizontal: false, vertical: true)
@@ -34,6 +35,10 @@ struct RootView: View {
         .alert(Words.notSavedTitle.text, isPresented: shows(.notSaved)) {
             Button(Words.ok.text) {}
         } message: { Text(Words.notSavedText.text) }
+        .alert(Words.endsTitle.text, isPresented: shows(.endsSending)) {
+            Button(Words.changeButton.text) { model.applyNetworks() }
+            Button(Words.cancel.text, role: .cancel) {}
+        } message: { Text(Words.endsText.text) }
         .alert(Words.clockNotGivenTitle.text, isPresented: shows(.clockNotGiven)) {
             Button(Words.ok.text) {}
         } message: { Text(Words.clockNotGivenText.text) }

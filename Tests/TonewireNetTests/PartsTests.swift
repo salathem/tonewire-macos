@@ -40,7 +40,7 @@ import TonewireCore
             for line in code.split(separator: "\n") where line.contains("import ") {
                 let module = line.split(separator: " ").last.map(String.init) ?? ""
                 let mayAskTheSystem = module == "SystemConfiguration"
-                    && ["SendPlace", "NetworkMark"].contains(name)
+                    && ["SendPlace", "SystemNetwork"].contains(name)
                 #expect(["Darwin", "Synchronization", "TonewireCore"].contains(module) || mayAskTheSystem, "\(name)")
             }
         }

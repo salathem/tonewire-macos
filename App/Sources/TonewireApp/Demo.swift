@@ -5,6 +5,7 @@
 import AppKit
 import SwiftUI
 import Synchronization
+import TonewireCore
 import TonewireEngine
 
 /// The app without a sound card, a network and the settings of the user. A release does not contain it.
@@ -12,7 +13,13 @@ import TonewireEngine
 ///     Tonewire --demo                        begins like the first time
 ///     Tonewire --demo --scene noCable        already set up, and something is missing
 ///     Tonewire --demo --channels 32          already set up, and several streams come in
+///     Tonewire --demo --channels 32 --network new      the same, in a network where nobody has answered yet
+///                                   --network cable    without a router
+///                                   --network refused  somebody has said no
+///                                   --network address  the cable is in, but there is no address
+///                                   --dock             and in the Dock, for tools that only see such apps
 ///     Tonewire --demo --pictures <folder>    draws every page into a file, and shows nothing on the screen
+///     Tonewire --demo --project <folder>     draws the two pictures for the page of the project
 ///     Tonewire --demo --clicks <folder>      clicks through every page by itself. Nobody sees it
 ///     Tonewire --demo --load                 says how much work the window is, with 2 and with 64 channels
 ///     Tonewire --demo --hidden <folder>      runs like the real one, but only writes what it would show. For
@@ -31,19 +38,34 @@ enum Demo {
         if let folder = value("--pictures") {
             DemoPictures.run(URL(filePath: folder, directoryHint: .isDirectory))
         }
+        if let folder = value("--project") {
+            DemoPictures.drawForProject(URL(filePath: folder, directoryHint: .isDirectory))
+        }
         if let folder = value("--hidden") {
             hide(URL(filePath: folder, directoryHint: .isDirectory), arguments)
         }
         let scene = value("--scene").flatMap(PretendedScene.init)
         let channels = value("--channels").flatMap { Int($0) }
+        let place = value("--network")
         let stage = Stage(
-            scene ?? .green, isSetUp: scene != nil || channels != nil, channels: channels ?? 2,
+            scene ?? (place == "address" ? .noCable : .green), isSetUp: scene != nil || channels != nil,
+            channels: channels ?? 2,
             incoming: channels == nil
                 ? [] : ["Monitor mix", "Choir", "Click", "Old recorder", "Large stage"],
-            listensWith: channels == nil ? nil : "one")
+            listensWith: channels == nil ? nil : "one",
+            at: place.map { $0 == "cable" ? PretendedDesk.withoutRouter : PretendedDesk.new })
+        if place == "refused" { stage.desk.answer(sends: false) }
+        if place == "address" { stage.desk.loseAddress() }
+        // Everything that somebody could want to see in the settings.
+        stage.desk.know(PretendedDesk.many)
+        stage.desk.loseOther()
+        stage.desk.takesTimeToMeasure()
         // For whoever clicks and wants to know why something opens or closes.
         stage.model.tellsAboutDetails = { fputs("\(Mouse.now) \($0)\n", stderr) }
-        Launch.run(AppDelegate(stage.model, only: nil, showsWindow: true))
+        let delegate = AppDelegate(stage.model, only: nil, showsWindow: true)
+        delegate.iconSymbol = { $0.isFine ? "theatermasks.fill" : "theatermasks" }
+        // Some tools only see programs that are in the Dock.
+        Launch.run(delegate, arguments.contains("--dock") ? .regular : .accessory)
     }
 
     private static func hide(_ folder: URL, _ arguments: [String]) -> Never {
@@ -72,7 +94,7 @@ enum Demo {
         let network = PretendedNetwork()
         let login = Login()
         let cue: PretendedCue
-        let desk = PretendedClockDesk()
+        let desk = PretendedDesk()
         let pasteboard = NSPasteboard(name: NSPasteboard.Name("org.tonewire.demo.\(UUID().uuidString)"))
         /// What the app wanted to show outside of its window.
         let shown = Shown()
@@ -81,7 +103,8 @@ enum Demo {
         init(
             _ scene: PretendedScene, isSetUp: Bool = true, channels: Int = 2, isLost: Bool = false,
             interfaces: [WiredInterface] = interfaces, store: SetupStore? = nil, sends: Bool = true,
-            incoming: [String] = [], listensWith device: String? = nil
+            incoming: [String] = [], listensWith device: String? = nil, at place: KnownNetwork? = nil,
+            name: String = "Stage", announcing streams: [(name: String, channels: Int)] = []
         ) {
             cue = PretendedCue()
             let store =
@@ -93,10 +116,14 @@ enum Demo {
                 try? Data("?".utf8).write(to: store.folder.appending(path: "setup.json"))
             }
             scene.begin(card, network)
-            let engine = Engine(store: store, card: card, network: network, clocks: desk)
+            if let place { desk.move(to: place) }
+            for (i, stream) in streams.enumerated() {
+                network.announce(stream.name, "239.69.42.\(i + 1)", channels: stream.channels)
+            }
+            let engine = Engine(store: store, card: card, network: network, desk: desk)
             if isSetUp {
                 try? engine.change(to: Setup(
-                    id: 7, name: "Stage", channels: channels, interface: "en7", interfaceTitle: "Ethernet",
+                    id: 7, name: name, channels: channels, interface: "en7", interfaceTitle: "Ethernet",
                     firstGroup: 0xEF45_0A01, sends: sends))
                 for name in incoming { PretendedScene.choose(name, in: engine, network) }
             }
@@ -121,7 +148,6 @@ enum Demo {
         var cueDevice, cueDeviceName: String?
         var cueVolume: Double?
         var clockDevice, clockDeviceName: String?
-        var clockNetworks: Set<String> = []
     }
 
     final class Login: LoginItem {

@@ -82,10 +82,9 @@ protocol AppMemory: AnyObject {
     var cueDevice: String? { get set }
     var cueDeviceName: String? { get set }
     var cueVolume: Double? { get set }
-    /// The device that gives us the clock, and the networks that get it from us.
+    /// The device that gives us the clock.
     var clockDevice: String? { get set }
     var clockDeviceName: String? { get set }
-    var clockNetworks: Set<String> { get set }
 }
 
 final class UserMemory: AppMemory {
@@ -122,10 +121,8 @@ final class UserMemory: AppMemory {
         get { defaults.string(forKey: "clockDeviceName") }
         set { store(newValue, "clockDeviceName") }
     }
-    var clockNetworks: Set<String> {
-        get { Set(defaults.stringArray(forKey: "clockNetworks") ?? []) }
-        set { store(newValue.sorted(), "clockNetworks") }
-    }
+    /// Which networks get the clock from us. Only version 0.3.0 has stored that here.
+    var clockNetworks: Set<String> { Set(defaults.stringArray(forKey: "clockNetworks") ?? []) }
 
     private func store(_ value: Any?, _ key: String) {
         defaults.set(value, forKey: key)

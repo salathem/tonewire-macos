@@ -740,6 +740,25 @@ private func pause(_ seconds: Double) async { try? await Task.sleep(for: .second
         await sending.stop()
     }
 
+    /// The old one refuses, but only after another one was chosen. That says nothing about the new one.
+    @Test("Another card while the old one still opens: never its trouble") func neverTheOldTrouble() async {
+        cards.change("one") { ($0.hangsFor, $0.error) = (0.4, -66) }
+        cards.change("two") { $0.hangsFor = 0.4 }
+        let player = CuePlayer(uid: "one", cards)
+        let sending = Sending(player)
+        player.press(.sent, channel(0, 0))
+        await pause(0.15)
+        player.choose("two")
+        player.press(.sent, channel(0, 0))
+        var isWrong = false
+        #expect(await hold(player, 3) {
+            if case .problem = player.status { isWrong = true }
+            return player.status == .hearing(.sent, channel(0, 0))
+        })
+        #expect(!isWrong && player.chosen == "two")
+        await sending.stop()
+    }
+
     /// The card runs, but nothing is being sent at all. Then nobody claims that anything is heard.
     @Test func nothingIsSent() async {
         let player = CuePlayer(uid: "two", cards)

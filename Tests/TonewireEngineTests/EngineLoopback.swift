@@ -32,10 +32,14 @@ final class LoopbackNetwork: Sendable {
     /// Ahead of the clock of this computer.
     private let ahead: Int64 = 1_798_761_600 * FrameTime.second
     private let hasClock = Atomic(false)
+    private let routerNumber = Atomic(1)
+    /// Takes the place of a `NetworkWatch` for whoever has none.
+    private let permit = SendPermit()
     private let isClosing = Atomic(false)
 
     init() {
         Self.mustBeLoopback()
+        permit.set(connection: 1, sound: true, clock: true)
         precondition(startThread("Clock of a test") { [self] in giveTime() } == 0)
     }
 
@@ -53,30 +57,48 @@ final class LoopbackNetwork: Sendable {
     // MARK: - For the engine
 
     /// Everything an engine works with. Only the card does not exist.
-    func parts(_ card: PretendedCard, _ clocks: any EngineClocks = NoClocks()) -> Worker.Parts {
-        Worker.Parts(card: card, openOutlet: open, openInlet: listen, openSearch: search, clocks: clocks)
+    ///
+    /// `desk`: without one, everything is allowed. `cue`: somebody can listen.
+    func parts(_ card: PretendedCard, _ desk: SystemDesk? = nil, _ cue: SystemCue? = nil) -> Worker.Parts {
+        Worker.Parts(
+            card: card,
+            openOutlet: { [self] interface in
+                guard let watch = desk?.watch(at: interface) else { return open(interface) }
+                return Outlet(clock: nil, sender: sender(watch.permit, watch.clock))
+            },
+            openInlet: { [self] in listen(into: $1, through: cue?.tap($1) ?? $1) }, openSearch: search,
+            desk: desk ?? NoDesk(), tap: { cue?.tap($0, slot: $1) ?? $0 })
     }
 
-    /// The clocks of an app that only listens. Nobody gives a clock here, so nothing can go out.
-    func clocks() -> SystemClocks {
+    /// A real desk with a real `NetworkWatch`, but the network that it sees is the one of `router`.
+    func desk(
+        _ networks: [KnownNetwork] = [],
+        store: @escaping @Sendable ([KnownNetwork]) throws -> Void = { _ in }
+    ) -> SystemDesk {
         let outputs = PretendedOutputs()
-        return SystemClocks(AudioDeviceClock(uid: nil, outputs), DeviceList { [] }, []) { [self] _, _ in
-            Room(network: networkClock())
+        return SystemDesk(
+            AudioDeviceClock(uid: nil, outputs), DeviceList { [] }, networks, store
+        ) { [self] _, networks in
+            Self.mustBeLoopback()
+            let setup = NetworkWatch.Setup(
+                interface: Self.name, place: look, sighting: { [self] _, ours in sighting(ours) },
+                isWiFi: { _ in false }, slept: { 0 }, secondsSince1970: { 1_798_761_600 })
+            return NetworkRoom(watch: NetworkWatch(setup, networkClock(), networks, false))
         }
     }
 
-    private struct Room: ClockRoom {
-        let network: NetworkClock
-        func start() { network.start() }
-        func stop() { network.stop() }
-        func wakeUp() { network.start() }
-        var clock: NetworkClock.Status { network.status }
-        func reading(at now: Int64) -> ClockEstimator.Clock? { network.clock(at: now) }
-        var leader: NetworkClockLeader.Status { .off }
-        func turnOn() -> Bool { false }
-        func turnOff() {}
-        var networks: Set<String> { [] }
-        var canBeRemembered: Bool { false }
+    /// The last byte of the hardware address of the router. Another one is another network.
+    var router: UInt8 {
+        get { UInt8(routerNumber.load(ordering: .relaxed)) }
+        set { routerNumber.store(Int(newValue), ordering: .relaxed) }
+    }
+
+    private func sighting(_ ours: UInt32?) -> NetworkSighting {
+        let hardware = "0:0:5e:0:53:" + String(router, radix: 16)
+        let isLinked = place.withLock { if case .some(.some) = $0 { true } else { false } }
+        return NetworkSighting(
+            isLinked: isLinked, address: ours, mask: TonewireTestSupport.address("255.0.0.0"),
+            router: .known(hardware: hardware, address: "192.0.2.1"))
     }
 
     private func networkClock() -> NetworkClock {
@@ -100,10 +122,12 @@ final class LoopbackNetwork: Sendable {
         }
     }
 
-    @Sendable func listen(_: String, into fromNetwork: StreamInputs) -> any StreamInlet {
+    private func listen(
+        into fromNetwork: StreamInputs, through sink: any BlockSink
+    ) -> any StreamInlet {
         Self.mustBeLoopback()
         let receiver = StreamReceiver(streams: []) { [self] streams in
-            Reception(interface: Self.name, streams: streams, sink: fromNetwork, look: look)
+            Reception(interface: Self.name, streams: streams, sink: sink, look: look)
         }
         receiver.start()
         return Inlet(receiver: receiver, fromNetwork: fromNetwork)
@@ -132,44 +156,49 @@ final class LoopbackNetwork: Sendable {
 
     /// The name of the interface does not matter: it always is the loopback.
     @Sendable func open(_: String) -> any StreamOutlet {
+        let clock = networkClock()
+        clock.start()
+        return Outlet(clock: clock, sender: sender(permit, clock))
+    }
+
+    private func sender(_ permit: SendPermit, _ clock: NetworkClock) -> StreamSender {
         Self.mustBeLoopback()
         let place: @Sendable () -> UInt32?? = { [self] in place.withLock(\.self) }
         let interface = if_nametoindex(Self.name)
-        let clock = networkClock()
-        clock.start()
-        let setup = Transmission.Setup(
-            interface: Self.name, clock: clock, listenFor: FrameTime.second / 2,
+        return StreamSender(Transmission.Setup(
+            interface: Self.name, permit: permit, clock: clock, listenFor: FrameTime.second / 2,
             announcementPort: announcementPort,
             look: { _ in place().map { SendPlace(interface: interface, address: $0, hardwareAddress: nil) } },
             isWiFi: { _ in false },
-            open: { target, place, dscp throws(GroupSocket.Failure) in
-                try Self.socket(to: target, place.interface, dscp)
-            })
-        return Outlet(clock: clock, sender: StreamSender(setup))
+            open: { target, place, dscp, ticket throws(GroupSocket.Failure) in
+                try Self.socket(to: target, place.interface, dscp, ticket)
+            }))
     }
 
     private struct Outlet: StreamOutlet {
-        let clock: NetworkClock
+        /// `nil`: somebody else takes care of it.
+        let clock: NetworkClock?
         let sender: StreamSender
         func begin(_ stream: OwnStream, from source: any BlockSource) -> Bool {
             sender.begin(stream, from: source)
         }
         func stop() {
             sender.stop()
-            clock.stop()
+            clock?.stop()
         }
         var status: [UInt64: SendingStatus] { sender.status }
     }
 
     private static func socket(
-        to target: SendTarget, _ interface: UInt32, _ dscp: UInt8
+        to target: SendTarget, _ interface: UInt32, _ dscp: UInt8, _ ticket: SendPermit.Ticket
     ) throws(GroupSocket.Failure) -> SendSocket {
         mustBeLoopback()
         precondition(
             interface == if_nametoindex(name) && !forbiddenPorts.contains(target.port),
             "That would go into the network")
         let place = SendPlace(interface: interface, address: address, hardwareAddress: nil)
-        let new = try SendSocket(to: target, at: place, dscp: dscp, from: address, reach: 0)
+        let new = try SendSocket(
+            to: target, at: place, dscp: dscp, with: ticket, from: address, reach: 0)
         precondition(new.get(IP_MULTICAST_TTL, UInt8(1)) == 0, "That would reach too far")
         return new
     }
@@ -202,6 +231,7 @@ final class LoopbackNetwork: Sendable {
         }
         var sequence: UInt16 = 0
         while !isClosing.load(ordering: .relaxed) {
+            permit.set(connection: 1, sound: true, clock: true)
             if hasClock.load(ordering: .relaxed) {
                 sequence &+= 1
                 if sequence % 4 == 0 { send(clock.announce(sequence), clockPorts[1]) }
@@ -417,12 +447,22 @@ final class CardThread: Sendable {
 
     /// Looks at every single sample for so many seconds. `true`: all of them were as expected.
     func isRight(for seconds: Double) -> Bool {
+        startChecking()
+        usleep(UInt32(seconds * 1e6))
+        let (wrong, frames) = endChecking()
+        return wrong == 0 && frames > Int(seconds * 40_000)
+    }
+
+    func startChecking() {
         wrong.store(0, ordering: .relaxed)
         checked.store(0, ordering: .relaxed)
         isChecking.store(true, ordering: .relaxed)
-        usleep(UInt32(seconds * 1e6))
+    }
+
+    /// So many samples were not as expected, and so many frames it has looked at.
+    func endChecking() -> (wrong: Int, frames: Int) {
         isChecking.store(false, ordering: .relaxed)
-        return wrong.load(ordering: .relaxed) == 0 && checked.load(ordering: .relaxed) > Int(seconds * 40_000)
+        return (wrong.load(ordering: .relaxed), checked.load(ordering: .relaxed))
     }
 
     var largestStep: Float { Float(bitPattern: step.load(ordering: .relaxed)) }

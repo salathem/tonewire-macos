@@ -123,6 +123,7 @@ This Swift package reads and writes what Tonewire sends over the network, and tu
 | `L16Probe` | Notices L24 that looks like L16, before anybody hears it |
 | `StreamStatus` | What a listener can say about a stream |
 | `ClockEstimator` | Reads the clock of a talker off its packets |
+| `KnownNetwork`, `NetworkRules` | How a network is recognised again, and when to ask |
 | `SendClock` | Decides when our own packets go out |
 | `FrameTime`, `IPv4` | Small helpers for time and addresses |
 
@@ -147,7 +148,9 @@ Real-time threads run the receiving part and `SendClock`. So these take no locks
 | `BlockSource` | What gives the sound for a stream, one millisecond after the other. `CardToNetwork` has them, or you write your own |
 | `NetworkClock` | Follows the clock that a network shares, for a `StreamSender`. It only listens |
 | `NetworkClockLeader` | Is the clock of a network that has none. Only if the user turns it on, and only in that network |
-| `NetworkMark` | How it recognises a network again |
+| `NetworkWatch` | Knows in which network this computer is, and lets something out only where somebody has allowed it |
+| `SendPermit` | The lock in front of everything that goes out. Every packet asks it, and it closes by itself after three seconds |
+| `SystemNetwork` | What macOS knows about the network: cable, address, router |
 | `NetworkProblem` | What stands in the way on this computer, as a value with the number of the system |
 | `NetworkPlace` | An interface and our address there |
 | `ClockBoard` | How a real-time thread reads the network clock without waiting |
@@ -174,19 +177,20 @@ Real-time threads run the receiving part and `SendClock`. So these take no locks
 let console = IPv4.number("239.100.0.0")!...IPv4.number("239.100.255.255")!
 let stream = OwnStream(
     id: 4711, name: "Monitor mix", group: "239.69.10.1", reserved: console, format: .l24, channels: 2)
-let clock = NetworkClock(interface: "en7")
-clock.start()
-let sender = StreamSender(interface: "en7", clock: clock)
+let watch = NetworkWatch(interface: "en7", networks: stored, wantsToSend: true)
+watch.start { /* show `watch.status`, and store `watch.networks` */ }
+let sender = StreamSender(interface: "en7", permit: watch.permit, clock: watch.clock)
 if let stream { sender.begin(stream, from: source) }
 ```
 
+- **Without a `NetworkWatch` nothing goes out at all.** In a network that it does not know yet, its status is `.asking`, and everything stays silent until you give an answer with `answer(sends:)`. It starts and stops the clock too, so the ports 319 and 320 are only taken where somebody needs them.
 - **Tell the user which class it is** (section 1). `SendingStatus.pace` says it. With a `NetworkClock`, every stream is class S as long as there is one: the timestamps are those of the network clock (`mediaclk:direct=0`), and the announcement names it after two seconds. Without one, it is class F and follows the clock of this computer. AES67 devices may reject that, or drift against it.
 - It changes from one to the other by itself. If the timestamps have to jump, it fades out before and in after. If the clock stops, it goes on at the last speed, and the announcement names the clock for ten more seconds, because it is often back at once.
-- **A `StreamSender` and a `NetworkClock` never send a clock, or ask one anything.** Only a `NetworkClockLeader` does, and you have to make one. It is off until `turnOn()`, listens for at least twelve seconds first, is silent as long as there is any other clock, and never leads over Wi-Fi (section 7).
+- **A `StreamSender` and a `NetworkClock` never send a clock, or ask one anything.** Only a `NetworkClockLeader` does, and you have to make one. It is off until `giveClock(true)` of the `NetworkWatch`, listens for at least twelve seconds first, is silent as long as there is any other clock, and never leads over Wi-Fi (section 7).
 - After the computer was stuck for up to 100 ms, it sends everything that is missing, the oldest first and not all at once. After a longer time it leaves that out. The status says how often, how long, and how many packets.
 - **`reserved` has no default, so you must think about it.** Two talkers on one group destroy each other's sound. Listening first finds a device that is switched on, but not one that is switched on later. So nothing ever goes to the reserved groups, and that is checked again before every single packet.
 - It listens for twelve seconds before the first packet. If somebody else sends or announces there, it does not begin, and says who it is. Every thirty seconds it listens again, and as soon as nobody is there any more, it begins. If it cannot listen, it does not begin either.
-- If the cable was out and our own address is still the same, it goes on at once. With another address it listens first, because that is another network.
+- If the cable was out for less than a minute and our own address is still the same, it goes on at once. Otherwise it first makes sure which network this is, by the hardware address of the router. With another address it listens first.
 - **Never over Wi-Fi** (section 3). It asks the system what kind of interface it is, also while it sends.
 - Packets stay in the local network (`timeToLive` 1) and are marked with DSCP 34. Both can be changed for networks that need something else (section 3).
 - It announces every stream about every ten seconds, and less often if there are many on the network. At the end it withdraws them three times.
@@ -294,7 +298,9 @@ A stream in the wrong format is noise at full level. So the format must be named
 - macOS lets a program open the ports 319 and 320 only for all addresses together. What goes to the group reaches everybody, but a packet for this computer alone goes to whoever opened the port first. If that was a `NetworkClock`, another program on the same computer that uses these ports for messages to itself does not get them. A program that does not share the ports cannot start as long as a `NetworkClock` runs.
 - It sends 48 kHz in packets of 1 ms, nothing else. L16 is only rounded, without dither.
 - While it sends, it does not check again whether somebody else has begun at the same address.
-- It takes the same address of our own as proof that it is still the same network. If another network happens to give this computer the same address, it goes on there without listening first.
+- If the cable goes from one network into another within a minute, and this computer has exactly the same address in both, sound goes out there until the other router is recognised: about 0.1 to 2 seconds in tests, 5 if there is no router.
+- A network without a router is recognised by our own address alone. Two of them with the same address look the same. The app says so when it asks.
+- Nobody has tried how macOS behaves in a real network without a router.
 - It refuses Wi-Fi only if the system says for certain that it is Wi-Fi. Adapters call themselves many things, and a bridge does not say what is behind it: an access point at the end of a cable, or Wi-Fi that shares a bridge with a cable, stays unnoticed. If an interface becomes Wi-Fi without any other sign, that takes up to five seconds.
 - The version in an announcement counts the seconds since 1900. As long as the program runs, it never falls back. If the clock of the computer is turned back between two runs, only the app can prevent that: store the version from `SendingStatus.announcement` and give it back as `lastVersion`.
 - The tests of `TonewireNet` run over the loopback interface. With a real cable, two adapters and a switch it has run on one Mac, and only with Tonewire for Windows on the other side.

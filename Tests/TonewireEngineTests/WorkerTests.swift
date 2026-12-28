@@ -37,8 +37,7 @@ import TonewireTestSupport
         let (card, network) = (bench.card.now, bench.network.now)
         // Nothing is ever done twice.
         #expect(
-            card.openings == 1 && card.configurations == 0 && network.outlets == 1
-                && bench.clocks.now.wakings == 0)
+            card.openings == 1 && card.configurations == 0 && network.outlets == 1)
         #expect(bench.versions == [4_000_000_000])
     }
 
@@ -311,20 +310,116 @@ import TonewireTestSupport
         #expect(bench.network.now.open.isEmpty && !bench.card.isOpen && bench.light == .orange(.notSetUp))
     }
 
-    @Test("The clocks are needed where the setup says, also if it only listens") func clocks() {
+    @Test("The network counts where the setup says, also if it only listens") func interfaces() {
         let bench = Bench()
         bench.run(1)
-        #expect(bench.clocks.now.interfaces == ["en7"])
+        #expect(bench.desk.now.interfaces == ["en7"])
         bench.setup?.sends = false
         bench.run(1)
         bench.setup?.sendDelay = 50
         bench.run(1)
-        #expect(bench.clocks.now.interfaces == ["en7"])
+        #expect(bench.desk.now.interfaces == ["en7"])
         bench.setup?.interface = "en8"
         bench.run(1)
         bench.setup = nil
         bench.run(1)
-        #expect(bench.clocks.now.interfaces == ["en7", "en8", nil])
+        #expect(bench.desk.now.interfaces == ["en7", "en8", nil])
+    }
+
+    @Test("Nobody has answered yet: nothing goes out, but everybody can see that programs play") func asks() {
+        let bench = Bench()
+        bench.desk.move(to: PretendedDesk.new)
+        bench.run(60)
+        #expect(bench.light == .orange(.unknownNetwork) && bench.report.place == .asking(PretendedDesk.new))
+        #expect(!bench.report.isSending && bench.report.descriptions.isEmpty && bench.versions.isEmpty)
+        #expect(bench.card.isOpen)
+        // From the answer on it is as always, with twelve seconds in which it only listens.
+        bench.desk.answer(sends: true)
+        bench.run(1)
+        #expect(bench.light == .orange(.checkingAddress))
+        bench.run(13)
+        #expect(bench.light == .green && bench.report.isSending && bench.network.now.outlets == 1)
+        // Into another network: it stops at once, and asks again.
+        bench.desk.move(to: PretendedDesk.withoutRouter)
+        bench.run(0.5)
+        #expect(!bench.report.isSending && bench.light == .orange(.unknownNetwork))
+        // Back at home nobody has to be asked.
+        bench.desk.move(to: PretendedDesk.home)
+        bench.run(14)
+        #expect(bench.light == .green && bench.report.isSending)
+    }
+
+    @Test("Not here: no light, nobody takes the sound, and what comes in plays on") func refused() throws {
+        let bench = Bench()
+        bench.desk.move(to: PretendedDesk.new)
+        bench.desk.answer(sends: false)
+        bench.run(5)
+        #expect(bench.light == .off && !bench.card.isOpen && !bench.report.isSending)
+        #expect(bench.card.now.questions == 0)
+        try bench.incoming.add(found("A", "239.69.40.1"), bench.setup!)
+        bench.network.announce("A", "239.69.40.1")
+        bench.run(5)
+        #expect(bench.light == .green && bench.card.hasOpenInputs && !bench.card.isOpen)
+        #expect(bench.report.incoming.map(\.state) == [.playing])
+        bench.desk.answer(sends: true)
+        bench.run(15)
+        #expect(bench.light == .green && bench.report.isSending && bench.card.isOpen)
+        #expect(bench.card.now.mistakes == 0)
+    }
+
+    @Test("Nobody knows yet where we are: it waits, and a moment of that is no alarm") func recognises() {
+        let bench = Bench()
+        bench.desk.change { $0.isRecognising = true }
+        bench.run(5)
+        #expect(bench.light == .orange(.recognisingNetwork) && Reason.recognisingNetwork.isWaiting)
+        #expect(!Reason.unknownNetwork.isWaiting)
+        bench.desk.change { $0.isRecognising = false }
+        bench.run(14)
+        #expect(bench.light == .green)
+        let before = bench.lights.count
+        bench.desk.change { $0.isRecognising = true }
+        bench.run(1)
+        #expect(bench.lights.count == before)
+        bench.run(2)
+        #expect(bench.light == .orange(.recognisingNetwork))
+    }
+
+    @Test("The cable is in, but there is no address: it waits, and then says why. For both halves the same")
+    func noAddress() throws {
+        let bench = Bench()
+        try bench.incoming.add(found("A", "239.69.40.1"), bench.setup!)
+        bench.network.announce("A", "239.69.40.1")
+        // The sender and the receiver only see that there is no address.
+        bench.network.change { $0.problem = .noAddress }
+        bench.desk.change { $0.isRecognising = true }
+        bench.run(5)
+        #expect(bench.light == .orange(.recognisingNetwork) && !bench.report.lacksAddress)
+        #expect(bench.report.incoming.map(\.state) == [.checking])
+        bench.desk.change { $0.lacksAddress = true }
+        bench.run(1)
+        #expect(bench.light == .orange(.noNetworkAddress) && !Reason.noNetworkAddress.isWaiting)
+        #expect(bench.report.incoming.map(\.state) == [.noNetworkAddress] && bench.report.lacksAddress)
+        // Whoever only listens learns the same.
+        bench.setup?.sends = false
+        bench.run(3)
+        #expect(bench.light == .orange(.noNetworkAddress))
+        // Without a cable it is the cable.
+        bench.desk.change { ($0.isRecognising, $0.lacksAddress, $0.here) = (false, false, nil) }
+        bench.run(3)
+        #expect(bench.light == .orange(.network(.noAddress)))
+        #expect(bench.report.incoming.map(\.state) == [.network(.noAddress)])
+    }
+
+    @Test("Whoever only listens is asked nothing, in no network") func onlyListens() {
+        let bench = Bench()
+        bench.setup?.sends = false
+        bench.desk.move(to: PretendedDesk.new)
+        bench.run(5)
+        #expect(bench.light == .orange(.nothingChosen) && !bench.desk.now.wantsToSend)
+        // From the moment on when somebody wants to send, there is a question.
+        bench.setup?.sends = true
+        bench.run(1)
+        #expect(bench.light == .orange(.unknownNetwork) && bench.desk.now.wantsToSend)
     }
 
     @Test("One pause counts once, and every lost packet") func gaps() {
@@ -342,17 +437,16 @@ import TonewireTestSupport
         #expect(bench.report.gaps == nil)
     }
 
-    @Test("The computer was asleep: it asks the network clock anew, and opens the card again if it is dead")
+    @Test("The computer was asleep: it opens the card again if it is dead")
     func sleeps() {
         let bench = Bench()
         bench.run(20)
         bench.asleep = 8 * 3600 * FrameTime.second
         bench.card.change { $0.isMute = true }
         bench.run(1)
-        #expect(bench.clocks.now.wakings == 1)
         bench.card.change { $0.isMute = false }
         bench.run(5)
-        #expect(bench.light == .green && bench.clocks.now.wakings == 1 && bench.network.now.outlets == 1)
+        #expect(bench.light == .green && bench.network.now.outlets == 1)
         #expect(!bench.lights.contains { $0.time > 20 })
     }
 

@@ -12,6 +12,8 @@ import TonewireCore
 struct SendSocket: Sendable {
     let descriptor: Int32
     private let target: SendTarget
+    /// Only as long as this is valid anything goes out.
+    private let ticket: SendPermit.Ticket
 
     /// If it is not certain that everything goes out on this interface, there is no socket.
     ///
@@ -20,11 +22,12 @@ struct SendSocket: Sendable {
     ///
     /// Only tests give `local` and `reach`: then it is bound to another address, and reaches less far.
     init(
-        to target: SendTarget, at place: SendPlace, dscp: UInt8, from local: UInt32? = nil, reach: UInt8? = nil
+        to target: SendTarget, at place: SendPlace, dscp: UInt8, with ticket: SendPermit.Ticket,
+        from local: UInt32? = nil, reach: UInt8? = nil
     ) throws(GroupSocket.Failure) {
         guard place.interface != 0, let address = local ?? place.address
         else { throw GroupSocket.Failure(number: ENXIO) }
-        self.init(wrapping: socket(AF_INET, SOCK_DGRAM, 0), to: target)
+        self.init(wrapping: socket(AF_INET, SOCK_DGRAM, 0), to: target, with: ticket)
         guard descriptor >= 0 else { throw GroupSocket.Failure(number: errno) }
         let interface = Int32(bitPattern: place.interface)
         let reach = reach ?? target.timeToLive
@@ -54,9 +57,10 @@ struct SendSocket: Sendable {
     }
 
     /// Without opening anything. Only tests use it, with something that is not such a socket.
-    init(wrapping descriptor: Int32, to target: SendTarget) {
+    init(wrapping descriptor: Int32, to target: SendTarget, with ticket: SendPermit.Ticket) {
         self.descriptor = descriptor
         self.target = target
+        self.ticket = ticket
     }
 
     func close() { _ = Darwin.close(descriptor) }
@@ -65,6 +69,8 @@ struct SendSocket: Sendable {
     func transmit(_ packet: UnsafeRawBufferPointer) -> Int32 {
         // Asked again for every single packet, also for announcements (SPEC section 3).
         guard target.isAllowed else { return EPERM }
+        // The cable may have come into another network a moment ago, or the computer was asleep.
+        guard ticket.isValid else { return ENETDOWN }
         var destination = GroupSocket.address(in_addr(s_addr: target.group.bigEndian), target.port)
         return withUnsafePointer(to: &destination) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {

@@ -202,7 +202,7 @@ extension LoopbackTests {
         }
 
         @Test("What is usual, and what we cannot send") func usualValues() {
-            let usual = Transmission.Setup(interface: "en99")
+            let usual = Transmission.Setup(interface: "en99", permit: SendPermit())
             #expect(usual.listenFor >= 10 * FrameTime.second && usual.announcementPort == 9875 && usual.dscp == 34)
             #expect(usual.listenFor == 12 * FrameTime.second && usual.listenAgainAfter == 30 * FrameTime.second)
             #expect(usual.namesClockAfter == 2 * FrameTime.second && usual.clock == nil)

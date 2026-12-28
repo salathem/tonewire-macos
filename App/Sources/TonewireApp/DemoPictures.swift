@@ -8,10 +8,6 @@ import TonewireEngine
 
 /// Draws every page in a window that never comes onto the screen.
 enum DemoPictures {
-    /// The visible part of the smallest screen that a Mac with this system usually has, without the menu bar,
-    /// the Dock and the title of the window.
-    static let highestPage = 660.0
-
     static func run(_ folder: URL) -> Never {
         NSApplication.shared.setActivationPolicy(.prohibited)
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -41,6 +37,17 @@ enum DemoPictures {
             ("status-64-incoming", Stage(.green, channels: 64, incoming: eight, listensWith: "two"), false),
             ("status-8-hint", Stage(.green, channels: 8), false),
             ("change-clock", Stage(.green, channels: 8), false),
+            ("change-more", Stage(.green, channels: 16, incoming: everything), true),
+            ("status-8-asking", Stage(.green, channels: 8, incoming: some, at: PretendedDesk.new), false),
+            ("status-64-asking", Stage(.green, channels: 64, incoming: eight, at: PretendedDesk.new), false),
+            ("status-8-refused", Stage(.green, channels: 8, incoming: some, at: PretendedDesk.new), false),
+            ("status-64-refused", Stage(.green, channels: 64, incoming: eight, at: PretendedDesk.new), false),
+            ("status-8-measuring", Stage(.green, channels: 8), false),
+            ("status-8-no-address", Stage(.noCable, channels: 8, incoming: some), false),
+            ("details-no-address", Stage(.noCable, channels: 8, incoming: some), false),
+            ("details-asking", Stage(.green, channels: 8, at: PretendedDesk.withoutRouter), false),
+            ("details-refused", Stage(.green, channels: 8, at: PretendedDesk.new), false),
+            ("networks", Stage(.green, channels: 8, at: PretendedDesk.new), false),
             ("status-off", Stage(.green, channels: 8, sends: false, incoming: ["Monitor mix"]), false),
             ("details-own", Stage(.green, channels: 8), false),
             ("details-incoming", Stage(.green, channels: 8, incoming: some), false),
@@ -69,6 +76,9 @@ enum DemoPictures {
         for first in stride(from: 0, to: pages.count, by: 8) {
             let some = pages[first..<min(first + 8, pages.count)]
             for page in some {
+                // The engine needs a moment for that.
+                if page.name.contains("refused") { page.stage.desk.answer(sends: false) }
+                if page.name.contains("no-address") { page.stage.desk.loseAddress() }
                 page.stage.model.engine.start()
                 if page.name.hasPrefix("choice") { page.stage.model.beginChoice() }
             }
@@ -81,7 +91,7 @@ enum DemoPictures {
                 }
             }
             for page in some {
-                prepare(page.name, page.stage.model)
+                prepare(page.name, page.stage.model, page.stage.desk)
                 for appearance in [NSAppearance.Name.aqua, .darkAqua] {
                     let view = RootView(model: page.stage.model, showsMore: page.showsMore)
                         .environment(\.detailsPlace, .inside)
@@ -91,7 +101,7 @@ enum DemoPictures {
                         NSAppearance(named: appearance))
                     guard appearance == .aqua else { continue }
                     print("\(Int(height))\t\(page.name)")
-                    if height > highestPage { isTooHigh = true }
+                    if height > Look.highestPage { isTooHigh = true }
                 }
                 page.stage.model.engine.stop()
             }
@@ -100,7 +110,7 @@ enum DemoPictures {
     }
 
     /// What somebody would have clicked before.
-    private static func prepare(_ name: String, _ model: AppModel) {
+    private static func prepare(_ name: String, _ model: AppModel, _ desk: PretendedDesk) {
         switch name {
         case "login": model.finish()
         case "change":
@@ -113,6 +123,21 @@ enum DemoPictures {
             model.beginChange()
             (model.clockDevice, model.givesClock) = ("two", true)
         case "choice-by-hand": model.chooseByHand()
+        case "change-more":
+            model.beginChange()
+            model.draft.name = "Hall"
+            model.draft.channels = 4
+        case "details-refused", "details-asking", "details-no-address": model.details = .side(.sending)
+        case "status-8-measuring":
+            desk.loseOther()
+            desk.takesTimeToMeasure()
+            desk.nameDevice("A very long name of an interface")
+            model.beginChange()
+            model.clockDevice = "two"
+            model.apply()
+        case "networks":
+            desk.know(PretendedDesk.many)
+            model.beginNetworks()
         case "status-8-incoming": model.press(.receiving, 2)
         case "status-64-incoming": model.press(.receiving, 3)
         case "details-own": model.click(.own(0))
@@ -125,7 +150,9 @@ enum DemoPictures {
 
     /// It says how high the page is.
     @discardableResult
-    private static func draw(_ view: some View, _ file: URL, _ appearance: NSAppearance?) -> Double {
+    static func draw(
+        _ view: some View, _ file: URL, _ appearance: NSAppearance?, isBare: Bool = false
+    ) -> Double {
         let hosting = NSHostingView(rootView: view)
         let window = NSWindow(
             contentRect: NSRect(origin: .zero, size: hosting.fittingSize), styleMask: [.titled],
@@ -138,7 +165,8 @@ enum DemoPictures {
         RunLoop.main.run(until: .now.addingTimeInterval(0.1))
         guard let picture = hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds) else { return 0 }
         appearance?.performAsCurrentDrawingAppearance {
-            if let context = NSGraphicsContext(bitmapImageRep: picture) {
+            // Around a frame there is nothing.
+            if !isBare, let context = NSGraphicsContext(bitmapImageRep: picture) {
                 NSGraphicsContext.saveGraphicsState()
                 NSGraphicsContext.current = context
                 Look.window.setFill()

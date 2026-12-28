@@ -8,12 +8,14 @@ import Foundation
 enum Words: String, CaseIterable {
     case greenTitle, greenText, yellowTitle, yellowText, greenListeningTitle, greenListeningText
     case notSetUpTitle, notSetUpText, preparingTitle, preparingText, checkingAddressTitle, checkingAddressText
-    case checkingStreamsTitle, checkingStreamsText, nothingChosenTitle, nothingChosenText, incomingTitle
+    case checkingStreamsTitle, checkingStreamsText, recognisingTitle, recognisingText, nothingChosenTitle,
+        nothingChosenText, incomingTitle
     case cardNotInstalledTitle, cardNotInstalledText, cardNotLoadedTitle, cardNotLoadedText
     case cardOutdatedTitle, cardOutdatedText
     case microphoneQuestionTitle, microphoneQuestionText, microphoneDeniedTitle, microphoneDeniedText
     case cardFailsTitle, cardFailsText, audioSystemHangsTitle, audioSystemHangsText
-    case noInterfaceTitle, noInterfaceText, noCableTitle, noCableText, wiFiTitle, wiFiText
+    case noInterfaceTitle, noInterfaceText, noCableTitle, noCableText, noAddressTitle, noAddressText
+    case wiFiTitle, wiFiText
     case networkNotPermittedTitle, networkNotPermittedText, portTakenTitle, portTakenText
     case networkFailsTitle, networkFailsText, addressTakenTitle, addressTakenText
     case addressNotAllowedTitle, addressNotAllowedText
@@ -46,8 +48,8 @@ enum Words: String, CaseIterable {
     case listenWith, listenWithNothing, listenWithMissing, volume, listenHint, listenChooseFirst
     case channelOne, hearsChannel, chooseOutput, cueMissing, cueTaken, cueFails
     case clock, clockOwn, clockNetwork, clockFrom, clockDeviceMissing, clockDeviceFails
-    case clockListens, clockIsGiven, clockIsNotGiven
-    case clockTakenFrom, clockFromNobody, clockGive, clockHere, clockHelp, clockForgets
+    case clockMeasures, clockListens, clockIsGiven, clockIsNotGiven
+    case clockTakenFrom, clockFromNobody, clockGive, clockHere, clockHelp
     case clockNotGivenTitle, clockNotGivenText
 
     case loginTitle, loginText, loginYes, loginNo, loginApproveTitle, loginApproveText, loginFailedTitle
@@ -55,7 +57,13 @@ enum Words: String, CaseIterable {
 
     case quitTitle, quitText, quitListeningText, quitStay, quitStayListening, quitButton
     case menuShow, menuQuit, menuEdit, menuUndo, menuCut, menuCopy, menuPaste, menuSelectAll, menuWindow
-    case menuClose
+    case menuClose, iconHint, iconMenu
+
+    case askTitle, askText, askYes, askNo, refusedHere, refusedText, sendHere, networkNoRouter,
+        onlyListensHere
+    case networksTitle, networksHelp, networkNow, networkUnknown, networkRouter, networkRouterMissing
+    case networkSeen, networkUnseen, networkGetsClock, networkUnanswered, networkSends, networkSilent
+    case networkForget, endsTitle, endsText
 
     static func channelCount(_ count: Int) -> String {
         count == 1 ? Words.channelsOne.text : Words.channelsSeveral.with(count)

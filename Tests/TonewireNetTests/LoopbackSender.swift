@@ -20,10 +20,11 @@ enum LoopbackSender {
         Loopback.mustBeLoopback(interface)
         precondition(!Loopback.forbiddenPorts.contains(announcementPort), "Others use this port")
         return Transmission.Setup(
-            interface: interface, listenFor: Int64(seconds * 1e9), announcementPort: announcementPort,
-            look: pretence.look, isWiFi: pretence.isWiFi, hear: pretence.hear,
-            open: { target, place, dscp throws(GroupSocket.Failure) in
-                let new = try open(target, on: place.interface, dscp: dscp)
+            interface: interface, permit: pretence.permit.permit, listenFor: Int64(seconds * 1e9),
+            announcementPort: announcementPort, look: pretence.look, isWiFi: pretence.isWiFi,
+            hear: pretence.hear,
+            open: { target, place, dscp, ticket throws(GroupSocket.Failure) in
+                let new = try open(target, on: place.interface, dscp: dscp, with: ticket)
                 pretence.note(new.descriptor, target.group, isEar: false)
                 return new
             },
@@ -33,14 +34,16 @@ enum LoopbackSender {
     static func new(_ setup: Transmission.Setup) -> StreamSender { StreamSender(setup) }
 
     static func open(
-        _ target: SendTarget, on interface: UInt32, dscp: UInt8 = 34
+        _ target: SendTarget, on interface: UInt32, dscp: UInt8 = 34,
+        with ticket: SendPermit.Ticket = TestPermit.ticket
     ) throws(GroupSocket.Failure) -> SendSocket {
         let place = SendPlace(interface: interface, address: Loopback.address, hardwareAddress: nil)
         Loopback.mustBeLoopback(Loopback.interface)
         precondition(
             [0, if_nametoindex(Loopback.interface)].contains(interface)
                 && !Loopback.forbiddenPorts.contains(target.port), "That would go into the network")
-        let new = try SendSocket(to: target, at: place, dscp: dscp, from: Loopback.address, reach: 0)
+        let new = try SendSocket(
+            to: target, at: place, dscp: dscp, with: ticket, from: Loopback.address, reach: 0)
         precondition(new.get(IP_MULTICAST_TTL, UInt8(1)) == 0, "That would reach too far")
         return new
     }
@@ -53,7 +56,7 @@ enum LoopbackSender {
         Loopback.mustBeLoopback(Loopback.interface)
         let interface = if_nametoindex(Loopback.interface)
         let place = SendPlace(interface: interface, address: address, hardwareAddress: nil)
-        let socket = try Transmission.openSocket(target, place, dscp)
+        let socket = try Transmission.openSocket(target, place, dscp, TestPermit.ticket)
         defer { socket.close() }
         return (
             socket.get(IP_MULTICAST_IF, ip_mreqn())?.imr_ifindex, socket.get(IP_MULTICAST_TTL, UInt8(0)),
@@ -61,9 +64,76 @@ enum LoopbackSender {
     }
 }
 
+/// Takes the place of a `NetworkWatch`: allows what a test wants, and says so again and again.
+final class TestPermit: Sendable {
+    private struct Content {
+        var connection = 1
+        var sound = true
+        var clock = true
+        var isSilent = false
+    }
+
+    let permit: SendPermit
+    private let content = Mutex(Content())
+    private let clock: Clock
+
+    /// Real time, and what was slept.
+    private final class Clock: Sendable {
+        let slept = Atomic<Int64>(0)
+        var now: Int64 { HostClock.now + slept.load(ordering: .relaxed) }
+    }
+
+    init(sound: Bool = true, clock: Bool = true) {
+        let time = Clock()
+        (self.clock, permit) = (time, SendPermit { time.now })
+        change { ($0.sound, $0.clock) = (sound, clock) }
+        run("Permit", isRealTime: false) { [weak self] in
+            while let self {
+                self.change { _ in }
+                usleep(100_000)
+            }
+        }
+    }
+
+    private func change(_ change: (inout Content) -> Void) {
+        content.withLock { content in
+            change(&content)
+            guard !content.isSilent else { return }
+            permit.set(connection: content.connection, sound: content.sound, clock: content.clock)
+        }
+    }
+
+    func allow(sound: Bool? = nil, clock: Bool? = nil) {
+        change { ($0.sound, $0.clock) = (sound ?? $0.sound, clock ?? $0.clock) }
+    }
+
+    /// The cable is in another network now.
+    func move(sound: Bool, clock: Bool) {
+        change { ($0.connection, $0.sound, $0.clock) = ($0.connection + 1, sound, clock) }
+    }
+
+    /// The watch gets no time any more, or has it again.
+    func fallSilent(_ yes: Bool) { change { $0.isSilent = yes } }
+
+    /// The computer sleeps, and only the clock of the permit goes on. The watch is not awake yet.
+    func sleep(_ seconds: Double) {
+        fallSilent(true)
+        clock.slept.add(Int64(seconds * 1e9), ordering: .relaxed)
+    }
+
+    /// For sockets that a test opens itself.
+    static var ticket: SendPermit.Ticket {
+        let permit = SendPermit { 0 }
+        permit.set(connection: 1, sound: true, clock: true)
+        return permit.ticket(for: .sound)!
+    }
+}
+
 /// What a test pretends to a sender about the interface, the clock and the network. The interface itself is
 /// always the loopback.
 final class SendPretence: Sendable {
+    /// Everything is allowed, until a test says something else.
+    let permit = TestPermit()
     static let hardwareAddress = MACAddress([0, 0, 0x5E, 0, 0x53, 1])!
 
     private let place: Mutex<SendPlace?>

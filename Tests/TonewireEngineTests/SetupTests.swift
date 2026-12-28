@@ -171,3 +171,50 @@ final class TestFolder {
         #expect(streams[0].id == 7_000)
     }
 }
+
+/// The answers for every network. Without them nothing goes out anywhere.
+@Suite struct NetworkStoreTests {
+    private let all = [
+        KnownNetwork(
+            id: "a", hasRouter: true, range: "192.0.2.0/24", lastSeen: 1_798_761_600, sends: true,
+            givesClock: true),
+        KnownNetwork(
+            id: "b", hasRouter: false, range: "203.0.113.128/25", lastSeen: 1_798_761_601, sends: false),
+        KnownNetwork(id: "c", hasRouter: true, range: "", lastSeen: 0, givesClock: true),
+    ]
+    private let folder = TestFolder()
+    private var file: URL { folder.url.appending(path: "networks.json") }
+
+    @Test("What was stored comes back, and a person can read where that was and when") func comesBack() throws
+    {
+        #expect(folder.store.loadNetworks().isEmpty)
+        try folder.store.save(all)
+        #expect(folder.store.loadNetworks() == all)
+        let text = try String(contentsOf: file, encoding: .utf8)
+        #expect(text.contains("192.0.2.0\\/24") || text.contains("192.0.2.0/24"))
+        #expect(text.contains("\"lastSeen\" : \"2027-01-01T00:00:00Z\""))
+        try folder.store.save([])
+        #expect(folder.store.loadNetworks().isEmpty)
+    }
+
+    @Test("Nobody can read it: nothing is allowed anywhere, and it asks again", arguments: [
+        "", "[", "{}", "[{\"id\": 7}]", "[{\"id\": \"a\", \"sends\": true}]",
+    ])
+    func unreadable(_ text: String) throws {
+        try FileManager.default.createDirectory(at: folder.url, withIntermediateDirectories: true)
+        try Data(text.utf8).write(to: file)
+        #expect(folder.store.loadNetworks(clocks: ["x"]).isEmpty)
+    }
+
+    @Test("From an older version: the setup stays, the clock too, but nobody has allowed any sound yet")
+    func older() throws {
+        // As 0.1.0, 0.2.0 and 0.3.0 have written it. None of them knew anything about networks.
+        try folder.store.save(Setup.test())
+        let known = folder.store.loadNetworks(clocks: ["y", "x"])
+        #expect(known.map(\.id) == ["x", "y"] && known.allSatisfy { $0.givesClock && $0.sends == nil })
+        #expect(folder.store.load() == .found(.test()))
+        // Only once. After that the file counts, whatever is in it.
+        try folder.store.save([all[1]])
+        #expect(folder.store.loadNetworks(clocks: ["y", "x"]) == [all[1]])
+    }
+}

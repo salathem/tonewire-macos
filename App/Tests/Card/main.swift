@@ -208,13 +208,13 @@ let card = TonewireCard(TonewireCard.Access(
         answered()
     }))
 /// What the card should follow. It does not exist either.
-let clocks = PretendedClockDesk()
+let desk = PretendedDesk()
 func newEngine() -> Engine {
     let engine = Engine(
         store,
         Worker.Parts(
             card: card, openOutlet: network.open, openInlet: { _, fromNetwork in Tones(fromNetwork) },
-            openSearch: network.search, flows: { _, _ in true }, clocks: clocks))
+            openSearch: network.search, flows: { _, _ in true }, desk: desk))
     engine.start()
     return engine
 }
@@ -360,7 +360,7 @@ func lead(_ seconds: Double, _ source: () -> CardSteering.Source?) {
     let end = HostClock.now + Int64(seconds * 1e9)
     while HostClock.now < end {
         let new = source()
-        clocks.change { $0.lead = new }
+        desk.change { $0.lead = new }
         usleep(100_000)
     }
 }
@@ -385,7 +385,7 @@ expectSound(engine, 64)
 expectInputs(engine, music)
 check(engine.report.light == .green, "\(engine.report.light)")
 // Nobody leads it any more. It goes back by itself, and nobody notices that either.
-clocks.change { $0.lead = nil }
+desk.change { $0.lead = nil }
 expect("Somebody still leads it") { !engine.report.isCardLed }
 sleep(9)
 expect("It does not go back: \(clockOfDriver("now"))") {

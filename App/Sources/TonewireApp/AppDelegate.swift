@@ -12,7 +12,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     /// `nil`: only a demo, which disturbs nobody.
     private let only: OnlyOne?
     private let showsWindow: Bool
-    private var icon: NSStatusItem?
+    private var icon: StatusIcon?
     private var window: NSWindow?
     private var timer: Timer?
     /// Without it macOS would slow down a program without a window, and let the computer fall asleep.
@@ -24,6 +24,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     /// Says what it would show, instead of showing anything.
     var says: ((String) -> Void)?
     #endif
+    /// Only a demo has another one, so that nobody mistakes it for the real app.
+    var iconSymbol: (Light) -> String = \.menuSymbol
 
     init(_ model: AppModel, only: OnlyOne?, showsWindow: Bool) {
         (self.model, self.only, self.showsWindow) = (model, only, showsWindow)
@@ -49,11 +51,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         #if DEMO
         if let says { return says("begin") }
         #endif
-        let icon = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         let menu = NSMenu()
         menu.delegate = self
-        icon.menu = menu
-        self.icon = icon
+        icon = StatusIcon(menu, symbol: iconSymbol) { [weak self] in self?.show() }
     }
 
     // MARK: - Ending
@@ -131,12 +131,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             window = new
         }
         look(every: 1 / 15)
-        window?.deminiaturize(nil)
-        NSApp.activate()
-        window?.makeKeyAndOrderFront(nil)
-        // Whoever macOS has started may not come to the front by itself. The window should be seen all the
-        // same.
-        window?.orderFrontRegardless()
+        window?.present()
     }
 
     func windowWillClose(_: Notification) {
@@ -168,13 +163,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
 
     private func look(after seconds: Double) {
         model.look(after: seconds)
-        guard let button = icon?.button else { return }
-        let title = Explanation(model.report).title
-        guard button.toolTip != "Tonewire: \(title)" else { return }
-        button.toolTip = "Tonewire: \(title)"
-        button.image = NSImage(
-            systemSymbolName: model.report.light.menuSymbol, accessibilityDescription: title)
-        button.image?.isTemplate = true
+        icon?.show(model.report.light, Explanation(model.report).title)
     }
 
     // MARK: - The menus

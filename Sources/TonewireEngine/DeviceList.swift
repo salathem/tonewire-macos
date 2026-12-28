@@ -34,7 +34,9 @@ final class DeviceList: Sendable {
         }
         if asks {
             queue.async { [self] in
+                // Always in the same order. A list that changes while somebody chooses from it is no help.
                 let new = find().map { SoundDevice(id: $0.uid, name: $0.name) }
+                    .sorted { ($0.name, $0.id) < ($1.name, $1.id) }
                 content.withLock { ($0.devices, $0.isAsking) = (new, false) }
             }
         }
