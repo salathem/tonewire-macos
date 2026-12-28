@@ -163,12 +163,12 @@ final class LoopbackNetwork: Sendable {
 
     private func sender(_ permit: SendPermit, _ clock: NetworkClock) -> StreamSender {
         Self.mustBeLoopback()
-        let place: @Sendable () -> UInt32?? = { [self] in place.withLock(\.self) }
+        let ours: @Sendable () -> UInt32?? = { [self] in place.withLock(\.self) }
         let interface = if_nametoindex(Self.name)
         return StreamSender(Transmission.Setup(
             interface: Self.name, permit: permit, clock: clock, listenFor: FrameTime.second / 2,
             announcementPort: announcementPort,
-            look: { _ in place().map { SendPlace(interface: interface, address: $0, hardwareAddress: nil) } },
+            look: { _ in ours().map { SendPlace(interface: interface, address: $0, hardwareAddress: nil) } },
             isWiFi: { _ in false },
             open: { target, place, dscp, ticket throws(GroupSocket.Failure) in
                 try Self.socket(to: target, place.interface, dscp, ticket)
