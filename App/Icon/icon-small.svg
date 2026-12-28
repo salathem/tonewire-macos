@@ -1,1 +1,7 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024"><defs><clipPath id="plate"><rect width="1024" height="1024" rx="230"/></clipPath></defs><g clip-path="url(#plate)"><rect width="1024" height="1024" fill="#ff6238"/><path d="M-90 494L36.0 494.0A96 96 0 0 1 129.8 569.4L156.5 691.2A108 108 0 0 0 369.5 678.5L404.5 319.5A108 108 0 0 1 619.5 319.5L654.5 678.5A108 108 0 0 0 867.5 691.2L894.2 569.4A96 96 0 0 1 988.0 494.0L1114 494" fill="none" stroke="#1d0d0a" stroke-width="132" stroke-linecap="round" stroke-linejoin="round"/></g></svg>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <defs><clipPath id="plate"><rect width="1024" height="1024" rx="230"/></clipPath></defs>
+  <g clip-path="url(#plate)">
+    <rect width="1024" height="1024" fill="#ff6238"/>
+    <path d="M-80 512H64A64 64 0 0 0 128 448A128 128 0 0 1 384 448V704A128 128 0 0 0 640 704V320A128 128 0 0 1 896 320V640A64 64 0 0 0 960 704H1104" fill="none" stroke="#1d0d0a" stroke-width="128" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+</svg>
