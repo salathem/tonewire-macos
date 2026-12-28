@@ -50,6 +50,9 @@ struct ReadingPosition {
     /// is used up. 0: sound was missing, for whatever reason. `nil`: nothing was playing.
     private(set) var reserve: Double?
 
+    /// The last frame it would have needed when sound was missing. What comes up to there comes too late.
+    private(set) var neededFrame = -1
+
     // What the writer has brought.
     private var newest = SoundRing.Block()
     /// The first frame of this run, and the one after the last.
@@ -275,7 +278,7 @@ struct ReadingPosition {
         let last = place + Int(fraction + Double(frames - 1) * step) + half
         guard last < end else {
             // Too late. By how much shows only when it is there.
-            (isLate, missingThen) = (true, lag + duration)
+            (isLate, missingThen, neededFrame) = (true, lag + duration, last)
             return loseSound()
         }
         reserve = Double(end - last - 1) / rate

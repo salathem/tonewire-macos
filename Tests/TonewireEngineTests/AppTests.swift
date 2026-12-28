@@ -98,10 +98,12 @@ private let app = URL(filePath: #filePath).deletingLastPathComponent().appending
     @Test("The three signs in the menu bar are different also without colors")
     func signs() {
         let signs = [Light.green, .yellow, .orange(.preparing), .orange(.cardNotLoaded)].map(\.menuSymbol)
-        #expect(Set(signs).count == 3 && signs[2] == signs[3])
+        // A clock of its own is no reason for another sign.
+        #expect(Set(signs).count == 3 && signs[0] == signs[1])
         for sign in signs { #expect(NSImage(systemSymbolName: sign, accessibilityDescription: nil) != nil) }
-        for light in [Light.green, .yellow, .orange(.preparing), .orange(.cardNotLoaded)] {
-            #expect(NSImage(systemSymbolName: light.symbol, accessibilityDescription: nil) != nil, "\(light)")
+        for health in [FieldContent.Bar.Health.fine, .waiting, .problem] {
+            #expect(
+                NSImage(systemSymbolName: health.symbol, accessibilityDescription: nil) != nil, "\(health)")
         }
     }
 
@@ -125,7 +127,7 @@ private let app = URL(filePath: #filePath).deletingLastPathComponent().appending
     }
 }
 
-@MainActor private final class PretendedLogin: LoginItem {
+@MainActor final class PretendedLogin: LoginItem {
     var state = LoginState.off
     var answer = LoginState.on
     var fails = false
@@ -145,9 +147,14 @@ private let app = URL(filePath: #filePath).deletingLastPathComponent().appending
     func openSettings() { calls.append("settings") }
 }
 
-@MainActor private final class PretendedMemory: AppMemory {
+@MainActor final class PretendedMemory: AppMemory {
     var hasAskedAboutLogin = false
     var registeredVersion: String?
+    var hasEverPlayed = false
+    var cueDevice, cueDeviceName: String?
+    var cueVolume: Double?
+    var clockDevice, clockDeviceName: String?
+    var clockNetworks: Set<String> = []
 }
 
 /// Everything that somebody can click, without a window.
@@ -212,7 +219,7 @@ private let app = URL(filePath: #filePath).deletingLastPathComponent().appending
         #expect(model.notice == nil)
         #expect(await stage.until { model.report.light == .green })
         #expect(stage.card.now.driver.name == "Hall left" && stage.card.now.driver.channels == 4)
-        #expect(await stage.until { model.bars.count == 4 })
+        #expect(await stage.until { model.board.levels[.sending]?.count == 4 })
         // The next time nobody asks again.
         let next = AppModel(
             stage.engine, login: stage.login, memory: stage.memory, findInterfaces: { [] })
@@ -237,7 +244,7 @@ private let app = URL(filePath: #filePath).deletingLastPathComponent().appending
         #expect(stage.login.calls.isEmpty && stage.memory.hasAskedAboutLogin && stage.model.page == .status)
     }
 
-    @Test("Changing: first a warning, then the page with what there is. Whoever cancels changes nothing")
+    @Test("Changing: the page opens at once with what there is. Whoever cancels changes nothing")
     func changes() async throws {
         let stage = Stage(.test())
         let model = stage.model
@@ -245,8 +252,7 @@ private let app = URL(filePath: #filePath).deletingLastPathComponent().appending
         #expect(model.page == .status)
         #expect(await stage.until { model.report.light == .green })
         stage.login.state = .on
-        model.askToChange()
-        #expect(model.page == .status && model.notice == .change)
+        // It opens at once. Nothing has happened yet, so there is nothing to warn about.
         model.beginChange()
         #expect(model.page == .setup(isFirst: false) && model.notice == nil && model.startsAtLogin)
         #expect(model.draft.setup == .test())
@@ -274,13 +280,31 @@ private let app = URL(filePath: #filePath).deletingLastPathComponent().appending
         #expect(
             stage.network.now.outlets == before && stage.login.calls.isEmpty && model.report.light == .green)
 
+        // Somebody plays, and this would interrupt him. So it asks, and only now.
+        #expect(await stage.until { !model.report.programs.isEmpty })
         model.beginChange()
         model.draft.channels = 8
         model.startsAtLogin = false
         model.finish()
+        #expect(model.notice == .interrupts(.seconds(15)) && model.page == .setup(isFirst: false))
+        #expect(stage.engine.setup?.channels == 2 && stage.login.calls.isEmpty)
+        // Cancelled: the page is still there, with everything that was entered.
+        model.notice = nil
+        #expect(model.draft.channels == 8 && !model.startsAtLogin && model.page == .setup(isFirst: false))
+        model.finish()
+        model.apply()
         #expect(model.page == .status && stage.engine.setup?.channels == 8 && stage.engine.setup?.id == 7_000)
+        #expect(model.notice == nil)
         #expect(stage.card.now.names == 0)
         #expect(await stage.until { stage.login.calls == ["off"] && model.report.light == .green })
+
+        // Nobody plays any more. Then nobody has to be asked.
+        stage.card.change { $0.programs = [] }
+        #expect(await stage.until { model.report.programs.isEmpty && !model.report.isSounding })
+        model.beginChange()
+        model.draft.channels = 4
+        model.finish()
+        #expect(model.notice == nil && model.page == .status && stage.engine.setup?.channels == 4)
     }
 
     @Test("What is wrong cannot be finished")
@@ -346,9 +370,12 @@ private let app = URL(filePath: #filePath).deletingLastPathComponent().appending
             loud.withUnsafeBufferPointer { stage.card.give($0, frames: 480, stride: 2) }
             return model.activity == "playsOne"
         })
-        #expect(abs((model.bars.first ?? 0) - 0.9) < 0.05)
+        #expect(abs((model.board.levels[.sending]?.first ?? 0) - 0.9) < 0.05)
         #expect(
-            await stage.until { model.bars.allSatisfy { $0 == 0 } && model.activity == "playsNothingReady" })
+            await stage.until {
+                model.board.levels[.sending]?.allSatisfy { $0 == 0 } == true
+                    && model.activity == "playsNothingReady"
+            })
     }
 
     @Test func bars() {

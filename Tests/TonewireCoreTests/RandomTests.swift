@@ -51,7 +51,6 @@ import TonewireTestSupport
             }
             if i % 10_000 == 0 { log.start(at: number) }
             if log.take(number) != .stale, log.take(number) != .stale { Issue.record("\(number) counts twice") }
-            if log.missing < 0 { Issue.record("\(log.missing) are missing") }
         }
     }
 

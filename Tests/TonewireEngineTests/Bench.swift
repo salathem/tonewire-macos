@@ -13,6 +13,7 @@ import TonewireTestSupport
 /// moment.
 final class Bench {
     let card = PretendedCard()
+    let clocks = PretendedClockDesk()
     let network: PretendedNetwork
     let worker: Worker
     /// In steps of a quarter of a second, like the real engine.
@@ -44,11 +45,11 @@ final class Bench {
             card.change { $0.driver = CardState.Driver(name: setup.name, channels: setup.channels) }
         }
         network.change { $0.clock = hasClock ? PretendedNetwork.clock : nil }
-        let list = List()
+        let (list, clocks) = (List(), clocks)
         // The sound itself has tests of its own. Here it goes through as soon as the card is open.
         let parts = Worker.Parts(
             card: card, openOutlet: network.open, openInlet: network.listen, openSearch: network.search,
-            flows: { [card] _, _ in card.isOpen }, neededDriver: 1)
+            flows: { [card] _, _ in card.isOpen }, neededDriver: 1, clocks: clocks)
         worker = Worker(
             parts,
             Worker.Listeners(

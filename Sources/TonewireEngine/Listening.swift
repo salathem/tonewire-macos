@@ -36,8 +36,13 @@ final class Listening {
     /// What was asked for last.
     private var arranged = [StreamInputs.Lane?](repeating: nil, count: Incoming.limit)
     private var delay = 0
+    private var frames = 0
     /// Since each of them is connected, in nanoseconds, by slot.
     private var leastReserve: [Int: Int64] = [:]
+    /// Packets that arrived in time for the receiver, but too late for the card.
+    private var late: [Int: Int] = [:]
+    private var timelines = Timelines()
+    private var timings: [Receiver.Timing] = []
     /// What the devices of these send now, if we cannot take it.
     private var refused: [Int: IncomingState] = [:]
     /// Since then packets arrive that do not fit.
@@ -67,8 +72,24 @@ final class Listening {
     }
 
     /// Only what has changed is touched. Everything else plays on.
-    func listen(to new: Incoming, _ setup: Setup, at now: Int64) {
-        guard new != incoming || setup != self.setup || !isArranged else { return }
+    ///
+    /// `frames`: so many the card takes at once.
+    func listen(to new: Incoming, _ setup: Setup, frames: Int, at now: Int64) {
+        // Whoever took one of our own streams back in would hear himself, and perhaps louder and louder.
+        let streams = new.streams.filter { !setup.isOwn($0.group, $0.port) }
+        let before = timelines.timelines
+        timelines.arrange(
+            streams,
+            (inlet?.status ?? [:]).mapValues { status in
+                ReceptionReport(
+                    plays: [.playing, .silent].contains(status.stream.state),
+                    hasDrifted: status.stream.drifts > 1,
+                    source: status.source)
+            })
+        guard
+            new != incoming || setup != self.setup || !isArranged || frames != self.frames
+                || timelines.timelines != before
+        else { return }
         for old in incoming.streams {
             // The same one, or where it was followed to.
             let isKept = new.streams.contains { stream in
@@ -77,37 +98,48 @@ final class Listening {
             if !isKept { tracker.forget(old.slot) }
             followed[old.slot] = nil
         }
-        (incoming, self.setup) = (new, setup)
+        (incoming, self.setup, self.frames) = (new, setup, frames)
         let isNewDelay = delay != setup.receiveDelay
         delay = setup.receiveDelay
         fromNetwork.setDelay(delay)
-        // Whoever took one of our own streams back in would hear himself, and perhaps louder and louder.
-        let streams = new.streams.filter { !setup.isOwn($0.group, $0.port) }
+        let places = timelines.timelines
+        fromNetwork.use(places)
         var lanes = [StreamInputs.Lane?](repeating: nil, count: Incoming.limit)
         for stream in streams {
             let room = stream.room(on: channels)
             guard room > 0 else { continue }
             lanes[stream.slot] = StreamInputs.Lane(
-                first: stream.firstInput - 1, channels: room, delay: stream.delay)
+                first: stream.firstInput - 1, channels: room, delay: stream.delay,
+                timeline: places[stream.slot] ?? 0)
         }
         // The buffers may still remember something from before.
         if arranged != lanes || isNewDelay { noteReserves() }
         for slot in 0..<Incoming.limit
         where arranged[slot] != lanes[slot] || lanes[slot]?.delay == nil && isNewDelay {
-            leastReserve[slot] = nil
+            (leastReserve[slot], late[slot]) = (nil, nil)
         }
         arranged = lanes
         isArranged = fromNetwork.arrange(lanes, at: now)
-        let old = wanted
-        wanted = streams.compactMap(\.wanted)
-        if inlet == nil, !wanted.isEmpty { inlet = open(interface, fromNetwork) }
+        let (old, oldTimings) = (wanted, timings)
+        wanted = streams.compactMap { stream in
+            var wanted = stream.wanted
+            wanted?.timeline = places[stream.slot] ?? 0
+            return wanted
+        }
+        timings = (0..<Receiver.slots).map { timeline in
+            let delays = streams.filter { places[$0.slot] == timeline }.map { $0.delay ?? delay }
+            return SoundDelay.timing(delays, cardFrames: frames)
+        }
+        let isNew = inlet == nil && !wanted.isEmpty
+        if isNew { inlet = open(interface, fromNetwork) }
+        if isNew || timings != oldTimings { inlet?.set(timings) }
         if wanted != old { inlet?.want(wanted) }
     }
 
     private func noteReserves() {
-        for (slot, new) in fromNetwork.takeLeastReserves().enumerated() {
-            guard let new, arranged[slot] != nil else { continue }
-            leastReserve[slot] = min(new, leastReserve[slot] ?? .max)
+        for (slot, new) in fromNetwork.takeTroubles().enumerated() where arranged[slot] != nil {
+            if let least = new.leastReserve { leastReserve[slot] = min(least, leastReserve[slot] ?? .max) }
+            late[slot, default: 0] += new.late
         }
     }
 
@@ -123,7 +155,8 @@ final class Listening {
             let status = statuses[stream.slot] ?? ReceptionStatus()
             report.state = state(stream, status, at: now)
             report.isUnannounced = status.stream.unannouncedPayloadType != nil
-            (report.late, report.lost) = (status.stream.late, status.stream.lost)
+            report.late = status.stream.late + (late[stream.slot] ?? 0)
+            report.lost = status.stream.lost
             // As long as its device is off, there is none. When it is back, it counts from the beginning.
             if [.searching, .gone].contains(status.stream.state) { leastReserve[stream.slot] = nil }
             report.leastReserve = leastReserve[stream.slot]
@@ -214,6 +247,7 @@ final class Listening {
         stuckSince = nil
         inlet?.stop()
         inlet = open(interface, fromNetwork)
+        inlet?.set(timings)
         inlet?.want(wanted)
     }
 }

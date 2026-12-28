@@ -149,12 +149,15 @@ final class Tones: StreamInlet {
             var time = HostClock.now
             while !isClosing.load(ordering: .relaxed) {
                 let streams = wanted.withLock(\.self)
-                func write(_ buffer: NetworkToCard, _ indices: Range<Int>) {
+                func write(_ buffer: NetworkToCard, _ indices: Range<Int>, _ timeline: Int) {
                     let ring = buffer.bridge.ring
                     guard ring.begin(frames: 48, time: time, now: HostClock.now) else { return }
                     for index in indices {
                         let (slot, channel) = (index / 8, index % 8)
-                        guard streams.contains(where: { $0.slot == slot && channel < $0.expected.channels })
+                        guard streams.contains(where: { stream in
+                            stream.slot == slot && channel < stream.expected.channels
+                                && stream.timeline == timeline
+                        })
                         else {
                             ring.writeSilence(index - indices.lowerBound)
                             continue
@@ -164,9 +167,11 @@ final class Tones: StreamInlet {
                     }
                     ring.end()
                 }
-                if !streams.isEmpty {
-                    write(fromNetwork.together, 0..<64)
-                    for one in streams { write(fromNetwork.alone(one.slot), one.slot * 8..<one.slot * 8 + 8) }
+                for timeline in Set(streams.map(\.timeline)) {
+                    write(fromNetwork.shared(timeline), 0..<64, timeline)
+                }
+                for one in streams {
+                    write(fromNetwork.alone(one.slot), one.slot * 8..<one.slot * 8 + 8, one.timeline)
                 }
                 time += 1_000_000
                 mach_wait_until(HostClock.ticks(at: time + 1_000_000))
@@ -175,6 +180,7 @@ final class Tones: StreamInlet {
         }
     }
 
+    func set(_: [Receiver.Timing]) {}
     func want(_ streams: [WantedStream]) { wanted.withLock { $0 = streams } }
     func stop() { isClosing.store(true, ordering: .relaxed) }
     var status: [Int: ReceptionStatus] {
@@ -201,12 +207,14 @@ let card = TonewireCard(TonewireCard.Access(
         permission.withLock { $0 = .granted }
         answered()
     }))
+/// What the card should follow. It does not exist either.
+let clocks = PretendedClockDesk()
 func newEngine() -> Engine {
     let engine = Engine(
         store,
         Worker.Parts(
             card: card, openOutlet: network.open, openInlet: { _, fromNetwork in Tones(fromNetwork) },
-            openSearch: network.search, flows: { _, _ in true }))
+            openSearch: network.search, flows: { _, _ in true }, clocks: clocks))
     engine.start()
     return engine
 }
@@ -214,6 +222,13 @@ func setup(_ name: String, _ channels: Int, sends: Bool = true) -> Setup {
     Setup(id: 7, name: name, channels: channels, interface: "en7", firstGroup: 0xEF45_0A01, sends: sends)
 }
 func nameOfCard() -> String? { Music.card?.thing(kAudioObjectPropertyName) as? String }
+
+/// What the driver itself says about its clock. Not a number: nothing.
+func clockOfDriver(_ what: String) -> Double {
+    let back = AudioObject.system.find(kAudioHardwarePropertyTranslateUIDToDevice, TonewireCard.back)
+    let clock = back?.thing(0x7463_6C6B) as? [String: Any]
+    return (clock?[what] as? NSNumber)?.doubleValue ?? .nan
+}
 
 /// All channels have arrived, each of them in its place, and nothing else.
 func expectSound(_ engine: Engine, _ channels: Int, line: Int = #line) {
@@ -328,6 +343,57 @@ try engine.remove(3)
 expectInputs(engine, music)
 check(engine.incoming.streams.count == 7 && music.inputs[24...31].allSatisfy { $0 == 0 }, "\(music.inputs)")
 print("ok: 64 channels in both directions, and one stream in the middle goes")
+
+// The card runs as fast as a network, 100 millionths faster than this computer. Everything plays on.
+check(card.look().driver?.version == 2 && card.clock() != nil, "The driver does not say where its clock is")
+check(!engine.report.isCardLed && clockOfDriver("led") == 0, "Somebody leads the card although nobody should")
+let beginning = HostClock.now
+let ahead = 100.0
+/// Frame 0 of the network was at `beginning`. It is asked anew every time, like a real one.
+func networkClock() -> CardSteering.Source {
+    let duration = ClockEstimator.Clock.nominal / (1 + ahead / 1e6)
+    let frames = (Double(HostClock.now - beginning) / duration).rounded()
+    return .network(PretendedNetwork.clock, ClockEstimator.Clock(
+        timestamp: UInt32(frames), time: beginning + Int64(frames * duration), frameDuration: duration))
+}
+func lead(_ seconds: Double, _ source: () -> CardSteering.Source?) {
+    let end = HostClock.now + Int64(seconds * 1e9)
+    while HostClock.now < end {
+        let new = source()
+        clocks.change { $0.lead = new }
+        usleep(100_000)
+    }
+}
+// It takes two looks until somebody trusts its clock, and then more than three seconds to get faster.
+lead(8, networkClock)
+check(engine.report.isCardLed && clockOfDriver("led") == 1, "Nobody leads the card")
+// It gets faster only gently, and then has to catch up with that.
+check((ahead - 1...ahead + 30).contains(clockOfDriver("now")), "It is \(clockOfDriver("now")) millionths faster")
+lead(16, networkClock)
+check(abs(clockOfDriver("now") - ahead) < 10, "It runs \(clockOfDriver("now")) millionths faster")
+/// How far the card has gone away from the network meanwhile, in microseconds.
+func distance() -> Double {
+    let point = card.clock()!
+    return (Double(point.time - beginning) * (1 + ahead / 1e6) / 1e9 - Double(point.frame) / 48_000) * 1e6
+}
+let place = distance()
+lead(8, networkClock)
+let drift = abs(distance() - place)
+// Without anybody who leads it, that would be 800.
+check(drift < 60, "In eight seconds it has gone away by \(drift) microseconds")
+expectSound(engine, 64)
+expectInputs(engine, music)
+check(engine.report.light == .green, "\(engine.report.light)")
+// Nobody leads it any more. It goes back by itself, and nobody notices that either.
+clocks.change { $0.lead = nil }
+expect("Somebody still leads it") { !engine.report.isCardLed }
+sleep(9)
+expect("It does not go back: \(clockOfDriver("now"))") {
+    clockOfDriver("now") == 0 && clockOfDriver("led") == 0
+}
+expectSound(engine, 64)
+expectInputs(engine, music)
+print("ok: the card follows a network, \(Int(drift.rounded())) microseconds beside it, and goes back again")
 
 // Fewer channels than the streams need, while everything plays.
 try engine.change(to: setup("Hall", 16))

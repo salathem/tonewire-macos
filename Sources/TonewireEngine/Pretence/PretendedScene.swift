@@ -7,14 +7,17 @@ import TonewireNet
 
 extension Engine {
     /// It does everything like the real one, but nothing it works with exists.
-    public convenience init(store: SetupStore, card: PretendedCard, network: PretendedNetwork) {
+    public convenience init(
+        store: SetupStore, card: PretendedCard, network: PretendedNetwork,
+        clocks: PretendedClockDesk = PretendedClockDesk()
+    ) {
         // Nobody there ever takes the sound, so it cannot be seen whether it goes through.
         self.init(
             store,
             Worker.Parts(
                 card: card, openOutlet: network.open, openInlet: network.listen, openSearch: network.search,
                 flows: { _, _ in card.isOpen },
-                delay: { _, wanted in wanted }))
+                delay: { _, wanted in wanted }, clocks: clocks))
     }
 }
 

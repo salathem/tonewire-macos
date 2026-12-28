@@ -21,6 +21,8 @@ final class Transmission: Sendable {
         var showsHardwareAddress = true
         /// `nil`: we always set the pace ourselves.
         var clock: NetworkClock?
+        /// As long as there is no such clock, it runs as fast as this.
+        var pace: (any PaceSource)?
         /// At least ten seconds (SPEC section 3).
         var listenFor = 12 * FrameTime.second
         /// If somebody else was there, it listens again after this time.
@@ -55,10 +57,12 @@ final class Transmission: Sendable {
     private static let askForWiFiAfter = 5 * FrameTime.second
     private static let tryAgainAfter = 2 * FrameTime.second
     private static let deletions = 3
+    /// A computer that is only a little late is not stuck.
+    private static let stallFrom = 5 * FrameTime.millisecond
     private static let atOnce = 1000
 
-    /// By `id`, for all senders in this program. So a version never falls back, even if somebody turns back the
-    /// clock of the computer (SPEC section 4).
+    /// By `id`, for all senders in this program. So a version never falls back, even if somebody turns back
+    /// the clock of the computer (SPEC section 4).
     private static let versions = Mutex<[UInt64: UInt64]>([:])
 
     private let setup: Setup
@@ -154,20 +158,24 @@ final class Transmission: Sendable {
         // It runs on while nothing goes out. So the timestamps fit the pause, and the SSRC may stay.
         var clock = SendClock(time: HostClock.now, timestamp: firstTimestamp)
         var isRunning = false
+        /// How late the last packet was.
+        var lastDelay: Int64 = 0
         func goOn() {
             let reading = setup.clock?.reading(at: HostClock.now)
-            clock.advance(following: reading?.clock, isFresh: reading?.isFresh == true)
+            clock.advance(
+                following: reading?.clock, isFresh: reading?.isFresh == true, pace: setup.pace?.speed)
             switch clock.source {
             case .own: pace.store(0, ordering: .relaxed)
             // As long as it still has to jump, it does not follow yet.
             case .stream: if !clock.wantsToJump { pace.store(reading?.name ?? 0, ordering: .relaxed) }
-            case .streamLost: pace.store(-abs(pace.load(ordering: .relaxed)), ordering: .relaxed)
+            // After a pause nobody else remembers which clock that was.
+            case .streamLost: pace.store(-(reading?.name ?? 0), ordering: .relaxed)
             }
         }
         while !isClosing.load(ordering: .relaxed) {
             let new = version.load(ordering: .acquiring)
-            // What it lets go of here, the other thread still holds until it sees `versionTaken`. So this thread
-            // never frees anything. If the other one is busy with it right now, it will be here again.
+            // What it lets go of here, the other thread still holds until it sees `versionTaken`. So this
+            // thread never frees anything. If the other one is busy with it right now, it will be here again.
             if new != taken, adopt(&here) {
                 taken = new
                 versionTaken.store(new, ordering: .releasing)
@@ -182,16 +190,22 @@ final class Transmission: Sendable {
                 // Nothing is late after a pause. It goes on from now, and asks the other clock at least once:
                 // what it knew before the pause is worth nothing any more. Nobody hears anything yet, so it
                 // can jump at once.
-                isRunning = true
+                (isRunning, lastDelay) = (true, 0)
                 let now = HostClock.now
                 _ = clock.catchUp(to: now)
                 repeat { goOn() } while clock.time < Double(now)
                 clock.jump()
             }
             let due = Int64(clock.time)
-            mach_wait_until(HostClock.ticks(at: due))
-            // If the computer was stuck for long, what is missing is left out. It must show all the same.
-            let isStuck = clock.catchUp(to: HostClock.now) > 0
+            mach_wait_until(HostClock.ticks(at: clock.turn))
+            // If the computer was stuck, everything goes out late. Only if that was for long, what is missing
+            // is left out. Both must show.
+            let now = HostClock.now
+            let leftOut = clock.catchUp(to: now)
+            let isStuck = leftOut > 0
+            // As long as it makes up for something, every packet is a little less late than the one before.
+            let isNewStall = now - due > lastDelay + Self.stallFrom
+            lastDelay = isStuck ? 0 : max(0, now - due)
             // Only the timestamps jump, not the sound. But whoever listens starts anew there, so it must be
             // silent.
             let isJumping = clock.wantsToJump
@@ -199,6 +213,9 @@ final class Transmission: Sendable {
             for slot in here.indices {
                 guard let stream = here[slot].stream, let socket = here[slot].socket, stream.isActive
                 else { continue }
+                if now - due > Self.stallFrom {
+                    stream.noteStall(now - due, isNew: isNewStall, leftOut: leftOut)
+                }
                 if isStuck {
                     stream.rest()
                 } else if stream.step.load(ordering: .relaxed) == .sending || !stream.isSilent {
@@ -366,9 +383,10 @@ final class Transmission: Sendable {
         desk.outlet?.close()
         (desk.ear, desk.outlet, desk.nextEar, desk.others) = (nil, nil, 0, AnnouncementList())
         guard let address = desk.address else { return }
-        // With the same address as before, the cable was only out for a moment, and it goes on. With another one
-        // we are in another network, and nobody knows whether the address is free there. So it begins anew, with
-        // another SSRC. In the old network we can no longer withdraw it, and here nobody has seen it.
+        // With the same address as before, the cable was only out for a moment, and it goes on. With another
+        // one we are in another network, and nobody knows whether the address is free there. So it begins
+        // anew, with another SSRC. In the old network we can no longer withdraw it, and here nobody has seen
+        // it.
         streams.withLock { streams in
             for i in desk.lines.indices {
                 guard let freeAt = desk.lines[i].freeAt, freeAt != address else { continue }
@@ -414,7 +432,8 @@ final class Transmission: Sendable {
                 desk.lines[i].ear = try open(target)
                 desk.lines[i].listeningSince = now
                 stream.error.store(0, ordering: .relaxed)
-                // Perhaps the network no longer knows that we want to hear announcements. So we tell it again.
+                // Perhaps the network no longer knows that we want to hear announcements. So we tell it
+                // again.
                 if let ear = desk.ear {
                     ear.leave(interface)
                     do throws(GroupSocket.Failure) { try ear.join(on: interface) } catch {
@@ -443,8 +462,8 @@ final class Transmission: Sendable {
         }
     }
 
-    /// Whoever cannot hear the announcements does not know whether the address is free. So nobody begins then.
-    /// Those that do not hear their own address either have already said why.
+    /// Whoever cannot hear the announcements does not know whether the address is free. So nobody begins
+    /// then. Those that do not hear their own address either have already said why.
     private func report(_ number: Int32, toListenersOf desk: Desk) {
         for line in desk.lines where line.isStep(.listening) && line.ear != nil {
             line.stream.error.store(number, ordering: .relaxed)
@@ -640,12 +659,13 @@ final class Transmission: Sendable {
     }
 
     private func removeFinished(_ desk: inout Desk) {
-        // Without a socket nobody fades it out any more, so it is done. Otherwise it would go on as soon as the
-        // cable is back.
+        // Without a socket nobody fades it out any more, so it is done. Otherwise it would go on as soon as
+        // the cable is back.
         for line in desk.lines where line.isStep(.ending) && line.socket == nil {
             line.stream.step.store(.done, ordering: .relaxed)
         }
-        // If all of them end, then together. A program that quits soon has withdrawn every stream at least once.
+        // If all of them end, then together. A program that quits soon has withdrawn every stream at least
+        // once.
         if isStopping.load(ordering: .relaxed), desk.lines.contains(where: { $0.isStep(.ending) }) { return }
         let finished = desk.lines.filter { $0.isStep(.done) }
         guard !finished.isEmpty else { return }
@@ -675,7 +695,7 @@ final class Transmission: Sendable {
             state: state(of: stream), lateness: stream.lateness.exchange(0, ordering: .relaxed),
             announcement: stream.announcement.withLock(\.self),
             announcementProblem: Self.isFailure(error) ? NetworkProblem(sending: error) : nil,
-            pace: stream.isActive ? sendingPace : .own)
+            pace: stream.isActive ? sendingPace : .own, gaps: stream.gaps)
     }
 
     private var sendingPace: SendingPace {

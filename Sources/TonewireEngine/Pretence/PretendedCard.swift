@@ -5,6 +5,7 @@
 import Darwin
 import Synchronization
 import TonewireAudio
+import TonewireCore
 
 /// A sound card that does not exist, with everything that can happen to a real one. For tests and for
 /// `--demo`.
@@ -26,6 +27,8 @@ public final class PretendedCard: SoundCard {
         /// It opens, but gives and takes nothing.
         var isMute = false
         var programs: [Program] = []
+        /// `nil`: the driver is too old to say so.
+        var clock: CardSteering.Point?
 
         var toNetwork: CardToNetwork?
         var fromNetwork: StreamInputs?
@@ -37,6 +40,9 @@ public final class PretendedCard: SoundCard {
         var changed: @Sendable () -> Void = {}
 
         // What a test wants to know.
+        /// How somebody wants to lead the clock.
+        var leads: [Double] = []
+        var clockQuestions = 0
         var openings = 0
         /// Only of the inputs.
         var inputOpenings = 0
@@ -162,6 +168,15 @@ public final class PretendedCard: SoundCard {
             if side == .toNetwork { content.toNetwork = nil } else { content.fromNetwork = nil }
         }
     }
+
+    public func clock() -> CardSteering.Point? {
+        change { content in
+            content.clockQuestions += 1
+            return content.clock
+        }
+    }
+
+    public func lead(_ millionths: Double) { change { $0.leads.append(millionths) } }
 
     // MARK: - The sound
 

@@ -99,7 +99,11 @@ public struct PTPListener: Sendable {
         masters[i].heard = max(masters[i].heard, arrival)
         switch message.content {
         case .announce(let grandmaster):
-            if arrival > masters[i].isThereUntil { masters[i].announcements = 0 }
+            if arrival > masters[i].isThereUntil {
+                masters[i].announcements = 0
+                // It was gone, and may come back with another time. Only its next `Sync` can tell.
+                if masters[i].grandmaster != nil { masters[i].isValidUntil = .min }
+            }
             masters[i].announcements += 1
             masters[i].grandmaster = grandmaster
             // The third one that is missing may still be a little late.

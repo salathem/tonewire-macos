@@ -18,6 +18,8 @@ public final class PretendedNetwork: Sendable {
         /// `nil`: nobody gives the time.
         var clock: PTPClock?
         var lostClock: PTPClock?
+        /// Of every stream that goes out.
+        var gaps = SendingGaps()
         /// How long it listens before it sends.
         var listensFor = 12 * FrameTime.second
         /// What others announce.
@@ -27,12 +29,15 @@ public final class PretendedNetwork: Sendable {
 
         // What a test wants to know.
         var outlets = 0
-        var wakings = 0
         /// All that have begun and not ended.
         var open: Set<Int> = []
         var sources: [UInt64: any BlockSource] = [:]
         var inlets = 0
         var openInlets: Set<Int> = []
+        /// By timeline, as the engine has said last.
+        var timings: [Receiver.Timing] = []
+        /// Where the packets for these addresses really come from. The others say nothing about it.
+        var origins: [String: UInt32] = [:]
         /// What really comes to these addresses. Elsewhere it is always what somebody expects.
         var sent: [String: Sound] = [:]
         var openSearches = 0
@@ -96,8 +101,6 @@ public final class PretendedNetwork: Sendable {
             network.change { _ = $0.open.remove(number) }
         }
 
-        func wakeUp() { network.change { $0.wakings += 1 } }
-
         var status: [UInt64: SendingStatus] {
             let (network, now) = (network.now, network.time())
             return lines.withLock { lines in
@@ -127,7 +130,8 @@ public final class PretendedNetwork: Sendable {
                 clock: network.clock.map(OwnClock.following) ?? .free(port: nil), version: 4_000_000_000)
             let pace: SendingPace = network.clock.map(SendingPace.network)
                 ?? network.lostClock.map(SendingPace.networkLost) ?? .own
-            return SendingStatus(state: .sending, announcement: announcement, pace: pace)
+            return SendingStatus(
+                state: .sending, announcement: announcement, pace: pace, gaps: network.gaps)
         }
     }
 
@@ -157,6 +161,7 @@ public final class PretendedNetwork: Sendable {
             }
         }
 
+        func set(_ timings: [Receiver.Timing]) { network.change { $0.timings = timings } }
         func stop() { network.change { _ = $0.openInlets.remove(number) } }
 
         var status: [Int: ReceptionStatus] {
@@ -165,7 +170,8 @@ public final class PretendedNetwork: Sendable {
                 let place = "\(stream.group):\(stream.port)"
                 let status = network.sent[place].flatMap { $0.status(for: stream.expected) }
                     ?? network.arriving[place] ?? StreamStatus()
-                return (stream.slot, ReceptionStatus(problem: network.problem, stream: status))
+                return (stream.slot, ReceptionStatus(
+                    problem: network.problem, stream: status, source: network.origins[place]))
             })
         }
 
@@ -212,7 +218,7 @@ public final class PretendedNetwork: Sendable {
     public func announce(
         _ name: String, _ group: String, port: UInt16 = 5004, channels: Int = 2, rate: Int = 48_000,
         format: String = "L24", source: String = "192.0.2.50", seenRecently: Bool = true,
-        session: UInt64? = nil, arrives state: StreamState? = .playing
+        session: UInt64? = nil, clock: String? = nil, arrives state: StreamState? = .playing
     ) {
         let now = time()
         change { content in
@@ -220,7 +226,7 @@ public final class PretendedNetwork: Sendable {
             content.found.append(AnnouncementList.Entry(
                 stream: Announcement.Stream(
                     name: name, group: group, port: port, channels: channels, rate: rate,
-                    format: SampleFormat(name: format), payloadType: 98),
+                    format: SampleFormat(name: format), payloadType: 98, clock: clock),
                 source: IPv4.number(source)!, seenRecently: seenRecently,
                 identity: session.map { Announcement.Identity(session: $0, origin: source) }, heard: now))
             content.found.sort { ($0.stream.name, $0.stream.group) < ($1.stream.name, $1.stream.group) }

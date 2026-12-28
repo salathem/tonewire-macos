@@ -2,6 +2,7 @@
 // Copyright 2026 The Tonewire authors
 
 import TonewireAudio
+import TonewireCore
 
 /// The two ways through the card. Each of them is opened alone, so that the one never disturbs the other.
 public enum CardSide: Sendable, CaseIterable {
@@ -39,6 +40,12 @@ public protocol SoundCard: Sendable {
     func open(channels: Int, frames: Int, from fromNetwork: StreamInputs) throws(CardFailure)
     /// After that nothing more comes, except perhaps one last block.
     func close(_ side: CardSide)
+
+    /// Where its clock is. `nil`: the driver does not say so. Only one that says so can be led.
+    func clock() -> CardSteering.Point?
+    /// From now on it runs so many millionths faster than the clock of this computer. The driver changes to
+    /// that gently, and forgets it after ten seconds.
+    func lead(_ millionths: Double)
 
     /// How many blocks have gone through so far. If that stands still, nothing works, whatever the system
     /// says.

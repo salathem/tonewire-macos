@@ -31,7 +31,7 @@ import TonewireTestSupport
 
     /// Which channel of which slot lies on this input, the first one is 0.
     private func lies(_ bench: Bench, _ input: Int) -> [Int]? {
-        bench.worker.listening?.fromNetwork.together.source(of: input).map { [$0.slot, $0.channel] }
+        bench.worker.listening?.fromNetwork.source(of: input).map { [$0.slot, $0.channel] }
     }
 
     @Test("Nobody has chosen anything: it is as if there were no inputs. It only collects what is announced")
@@ -191,7 +191,7 @@ import TonewireTestSupport
         bench.run(20)
         let inputs = try #require(bench.worker.listening?.fromNetwork)
         #expect(bench.card.now.frames == [.toNetwork: 128, .fromNetwork: 128])
-        #expect(inputs.together.minimumDelay == 10_000_000)
+        #expect(inputs.shared(0).minimumDelay == 10_000_000)
         #expect(bench.worker.sending?.toNetwork.minimumDelay == 9_000_000)
         for (sending, receiving, frames) in [
             (4, 10, 64), (3, 50, 32), (100, 500, 256), (5, 3, 32), (10, 10, 128),
@@ -201,7 +201,7 @@ import TonewireTestSupport
             // Without its last millisecond, in which the packet is filled.
             #expect(
                 bench.worker.sending?.toNetwork.minimumDelay == Int64(sending - 1) * FrameTime.millisecond)
-            #expect(inputs.together.minimumDelay == Int64(receiving) * FrameTime.millisecond)
+            #expect(inputs.shared(0).minimumDelay == Int64(receiving) * FrameTime.millisecond)
             #expect(bench.card.now.frames == [.toNetwork: frames, .fromNetwork: frames])
             #expect(bench.light == .green && states(bench) == [.playing, .playing])
         }
@@ -209,7 +209,7 @@ import TonewireTestSupport
         bench.incoming.change(delay: 80, of: 1)
         bench.run(1)
         #expect(inputs.alone(1).minimumDelay == 80_000_000 && inputs.alone(1).source(of: 1)?.channel == 1)
-        #expect(lies(bench, 0) == [0, 0] && lies(bench, 2) == nil)
+        #expect(lies(bench, 0) == [0, 0] && lies(bench, 2) == [1, 0] && inputs.shared(0).source(of: 2) == nil)
         bench.incoming.change(delay: 90, of: 1)
         bench.look()
         #expect(inputs.alone(1).minimumDelay == 90_000_000 && inputs.alone(1).source(of: 1) != nil)
@@ -413,6 +413,55 @@ import TonewireTestSupport
         #expect(states(bench) == [.playing, .playing])
     }
 
+    @Test("Every device has a timeline of its own, and nobody is moved while he plays") func timelines()
+        throws
+    {
+        let bench = try bench(chosen: 2)
+        bench.network.announce("Other", "239.69.40.9", source: "192.0.2.51", session: 9)
+        try bench.incoming.add(
+            found("Other", "239.69.40.9", source: "192.0.2.51", session: 9), bench.setup!)
+        bench.run(20)
+        func wanted() -> [Int] { bench.network.now.wanted.map(\.timeline) }
+        #expect(wanted() == [0, 0, 1] && states(bench) == [.playing, .playing, .playing])
+        #expect(bench.network.now.timings.count == 8 && bench.network.now.timings[0].closeness == 5_000_000)
+        let inputs = try #require(bench.worker.listening?.fromNetwork)
+        #expect(lies(bench, 0) == [0, 0] && lies(bench, 4) == [2, 0])
+        #expect(inputs.shared(0).source(of: 4) == nil && inputs.shared(1).source(of: 4)?.slot == 2)
+        // The second one of the first device drifts away, whatever its device says. Now it has a timeline of
+        // its own. Once may also have been a jam.
+        for drifts in 1...2 {
+            #expect(wanted() == [0, 0, 1])
+            bench.network.change {
+                $0.arriving["239.69.40.2:5004"] = StreamStatus(state: .gone, drifts: drifts)
+            }
+            bench.run(1.5)
+        }
+        #expect(wanted() == [0, 2, 1] && lies(bench, 2) == [1, 0] && inputs.shared(2).source(of: 2) != nil)
+        #expect(lies(bench, 0) == [0, 0] && lies(bench, 4) == [2, 0])
+        arrives(bench, 2, .playing)
+        bench.run(60)
+        #expect(wanted() == [0, 2, 1] && states(bench) == [.playing, .playing, .playing])
+        // One that was entered by hand. When its packets come, they show that it is from the first device.
+        try bench.incoming.add(
+            "Hand", group: "239.69.42.1", port: 5004, format: .l24, channels: 1, bench.setup!)
+        bench.run(1)
+        #expect(wanted() == [0, 2, 1, 3])
+        bench.network.change { content in
+            content.origins["239.69.42.1:5004"] = address("192.0.2.50")
+            content.arriving["239.69.42.1:5004"] = StreamStatus(state: .searching, bytesPerFrame: 3)
+        }
+        bench.run(1)
+        #expect(wanted() == [0, 2, 1, 0])
+        bench.network.change { $0.arriving["239.69.42.1:5004"] = StreamStatus(state: .playing) }
+        bench.run(1)
+        #expect(states(bench) == [.playing, .playing, .playing, .playing] && lies(bench, 6) == [3, 0])
+        // Another delay changes how long they wait for each other, and nothing else.
+        let wishes = bench.network.now.wishes
+        bench.setup?.receiveDelay = 200
+        bench.run(1)
+        #expect(bench.network.now.timings[0].patience > 100_000_000 && bench.network.now.wishes == wishes)
+    }
+
     @Test("The card takes nothing: that is said at every stream that would play")
     func cardTakesNothing() throws {
         let bench = try bench(chosen: 2)
@@ -505,17 +554,11 @@ import TonewireTestSupport
 
     /// Every stream is on its inputs, in its buffer, and nothing else is anywhere.
     private func everythingLies(_ bench: Bench, on card: Int) -> Bool {
-        guard let inputs = bench.worker.listening?.fromNetwork else { return false }
+        guard bench.worker.listening != nil else { return false }
         var expected = [[Int]?](repeating: nil, count: card)
         for stream in bench.incoming.streams {
             for channel in 0..<stream.room(on: card) {
-                if stream.delay == nil {
-                    expected[stream.firstInput - 1 + channel] = [stream.slot, channel]
-                } else {
-                    guard inputs.alone(stream.slot).source(of: channel)?.channel == channel else {
-                        return false
-                    }
-                }
+                expected[stream.firstInput - 1 + channel] = [stream.slot, channel]
             }
         }
         return (0..<card).allSatisfy { lies(bench, $0) == expected[$0] }

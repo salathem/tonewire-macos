@@ -76,8 +76,30 @@ plain "The clock rounds at every point" '*ticks = (UInt64)(*number * above / bel
     '*ticks = (UInt64)(*number * (UInt64)(above / below));'
 plain "The clock is one tick late" '(((unsigned __int128)elapsed + 1) * below - 1) / above' \
     '((unsigned __int128)elapsed * below) / above'
-plain "The back has another clock" 'lastPoint(ticksNow() - gBeginning,' \
-    'lastPoint(ticksNow() - gBeginning + device * 1000000ull,'
+plain "The back has another clock" '*time = gBeginning + point.ticks;' \
+    '*time = gBeginning + point.ticks + device * 1000;'
+plain "501 millionths count" 'fabs(speed) <= (Float64)LIMIT' 'fabs(speed) <= 501'
+plain "NaN counts as a speed" '!(fabs(speed) <= (Float64)LIMIT)' 'fabs(speed) > (Float64)LIMIT'
+plain "The clock takes a new speed at once" 'fmax(-STEP, fmin(STEP, aim - before))' '(aim - before)'
+plain "A wish counts longer than it says" 'gLedUntil = named + 1 + LED;' 'gLedUntil = named + 3 + LED;'
+plain "A wish changes a period that has begun" 'exact.times[1] = exactTimeOf(named + 1);' \
+    'exact.times[1] = exact.times[0] + gPeriod;'
+plain "Parts of a tick get lost between two plans" 'exact.times[1] = exactTimeOf(named + 1);' \
+    'exact.times[1] = exactTimeOf(named + 1) >> 64 << 64;'
+plain "Between two points there is a little too little" 'return ((above << 64) + below - 1) / below;' \
+    'return (above << 64) / below;'
+plain "A wish begins in the past if nobody has asked" 'named = pointNow().number;' \
+    'named = atomic_load(&gClock) & NAMED;'
+plain "A new plan changes a point that is named" 'if ((clock & NAMED) > named) named = clock & NAMED;' ''
+plain "The points are not named" \
+    '} else if (atomic_compare_exchange_strong(&gClock, &clock, new)) return point;' \
+    '} else return new ? point : (Moment){0};'
+plain "After 65535 wishes nobody leads" '(clock >> PLAN_SHIFT) % 0xFFFF + 1' '(clock >> PLAN_SHIFT) + 1'
+plain "It names the wish, and not how fast it runs" 'now = speedFrom(point.number);' 'now = wished;'
+plain "It is not told that somebody leads" 'if (!gIsLedTold || speed != gLedAt) gNews |= NEW_CLOCK;' ''
+plain "Every repeated wish is told" 'if (!gIsLedTold || speed != gLedAt) gNews' 'if (true) gNews'
+plain "It is not told that nobody leads any more" 'if (gIsLedTold && !isLed()) gIsLedTold' \
+    'if (false && gIsLedTold && !isLed()) gIsLedTold'
 
 # Rings and the real-time path
 plain "Times before the beginning write beside the ring" '        if (frame < 0) continue;
@@ -206,7 +228,7 @@ plain "The back also tells about the devices" \
     'host->PropertiesChanged(host, back, count, addresses);'
 
 # Bundle and package
-mistake plain build.sh "The bundle names another version" 'CFBundleVersion $VERSION"' 'CFBundleVersion 2"'
+mistake plain build.sh "The bundle names another version" 'CFBundleVersion $VERSION"' 'CFBundleVersion 99"'
 mistake package package/component.plist "The driver follows a copy that was moved" \
     '<key>BundleIsRelocatable</key>
 		<false/>' '<key>BundleIsRelocatable</key>

@@ -18,6 +18,9 @@ private final class SendingBench {
     var sound: (_ channel: Int, _ time: Double) -> Double = { _, time in 0.5 * sin(2 * .pi * 1000 * time) }
     /// `false`: the card stands still.
     var cardIsOn = true
+    /// `true`: the sender does not get its turn. Afterwards it asks for everything that it has missed.
+    var isStuck = false
+    private var missed: [Int] = []
     /// Which streams are being sent, by slot.
     var isSending: [Bool]
     /// By slot and channel, exactly as it goes out: the sender fades in whatever begins.
@@ -61,18 +64,21 @@ private final class SendingBench {
                     }
                 }
             }
-            for slot in sources.indices { ask(slot) }
+            missed.append(block)
+            guard !isStuck else { continue }
+            for one in missed { for slot in sources.indices { ask(slot, for: one) } }
+            missed = []
         }
     }
 
-    private func ask(_ slot: Int) {
+    private func ask(_ slot: Int, for block: Int) {
         guard isSending[slot] else {
             fades[slot] = 0
             for channel in 0..<channels { sent[slot][channel] += Array(repeating: 0, count: OutgoingBlock.frames) }
             return
         }
         var samples = [Float](repeating: 0, count: channels * OutgoingBlock.frames)
-        let time = nanoseconds(second) - FrameTime.millisecond
+        let time = nanoseconds(Double(block) / 1000) - FrameTime.millisecond
         let hasSound = card.fill(&samples, channels: channels, slot: slot, at: time, now: nanoseconds(second))
         if !hasSound { fades[slot] = 0 }
         for frame in 0..<OutgoingBlock.frames {
@@ -107,8 +113,41 @@ private final class SendingBench {
         #expect(bench.delay < Double(frames) / rate * 1000 + 2 + 0.7 + 3.5)
     }
 
-    /// All eight streams bring the same sound, each in another channel. Not a single frame may differ, not even
-    /// after a dropout or for a stream that began later.
+    /// The sender stands still, and then asks for everything that it has missed. It must all still be there,
+    /// even with the longest delay.
+    @Test("Section 6: the sound waits for a sender that was stuck", arguments: [
+        44_100.0, 48_000, 96_000, 192_000,
+    ], [3, 100])
+    func waitsForTheSender(rate: Double, delay: Int64) {
+        let bench = SendingBench(rate: rate, frames: 512)
+        bench.card.minimumDelay = delay * FrameTime.millisecond
+        bench.connect(0, to: 0, 0)
+        bench.run(3)
+        #expect(bench.status.isPlaying && bench.status.dropouts == 0)
+        /// How many packets were asked for before, and whether nobody hears anything of it.
+        func isUnbroken(after stall: Int) -> Bool {
+            let (packets, dropouts) = (bench.sent[0][0].count / 48, bench.status.dropouts)
+            bench.isStuck = true
+            bench.run(Double(stall) / 1000)
+            bench.isStuck = false
+            bench.run(0.5)
+            #expect(bench.sent[0][0].count / 48 == packets + stall + 500)
+            let sound = bench.sent[0][0].suffix((stall + 500) * 48)
+            return bench.status.dropouts == dropouts
+                && largestStep(sound) < undisturbedStep(1000, level: 0.5) * 1.01
+        }
+        for stall in [3, 13, 27, 90, 100, 100] { #expect(isUnbroken(after: stall), "\(stall)") }
+        var longest = 100
+        while longest < 400, isUnbroken(after: longest + 10) { longest += 10 }
+        print("""
+            Card with \(Int(rate)) Hz and \(delay) ms of delay: its sound waits up to \(longest) ms \
+            for a sender
+            """)
+        #expect(longest >= 150)
+    }
+
+    /// All eight streams bring the same sound, each in another channel. Not a single frame may differ, not
+    /// even after a dropout or for a stream that began later.
     @Test("Section 6: all streams together to the frame", arguments: [44_100.0, 48_000, 96_000])
     func togetherToTheFrame(rate: Double) {
         let bench = SendingBench(rate: rate, cardChannels: 8, frames: 256, streams: 8, channels: 8)

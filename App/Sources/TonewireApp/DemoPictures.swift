@@ -17,6 +17,7 @@ enum DemoPictures {
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         typealias Stage = Demo.Stage
         let everything = ["Monitor mix", "Choir", "Click", "Old recorder"]
+        let some = ["Monitor mix", "Click", "Old recorder"]
         let eight = everything + (1...4).map { "Extra \($0)" }
         var pages: [(name: String, stage: Stage, showsMore: Bool)] = [
             ("setup", Stage(.green, isSetUp: false), false),
@@ -30,18 +31,21 @@ enum DemoPictures {
             ("choice", Stage(.green, channels: 16, incoming: ["Monitor mix"]), false),
             ("choice-by-hand", Stage(.green, channels: 4, incoming: ["Monitor mix"]), true),
             ("choice-nothing", Stage(.noCable), false),
-            ("status-green-8", Stage(.green, channels: 8), false),
-            ("status-green-16-incoming", Stage(.green, channels: 16, incoming: everything), false),
-            ("status-green-64-incoming", Stage(.green, channels: 64, incoming: eight), false),
+            ("status-2", Stage(.green, channels: 2, incoming: ["Click"], listensWith: "one"), false),
+            ("status-8", Stage(.green, channels: 8, listensWith: "one"), false),
+            ("status-8-incoming", Stage(.green, channels: 8, incoming: some, listensWith: "one"), false),
             (
-                "status-listening",
-                Stage(.green, channels: 16, sends: false, incoming: ["Monitor mix", "Choir"]), false
-            ),
-            (
-                "status-listening-missing", Stage(.green, channels: 16, sends: false, incoming: everything),
+                "status-16-incoming", Stage(.green, channels: 16, incoming: everything, listensWith: "two"),
                 false
             ),
-            ("status-listening-nothing", Stage(.green, sends: false), false),
+            ("status-64-incoming", Stage(.green, channels: 64, incoming: eight, listensWith: "two"), false),
+            ("status-8-hint", Stage(.green, channels: 8), false),
+            ("change-clock", Stage(.green, channels: 8), false),
+            ("status-off", Stage(.green, channels: 8, sends: false, incoming: ["Monitor mix"]), false),
+            ("details-own", Stage(.green, channels: 8), false),
+            ("details-incoming", Stage(.green, channels: 8, incoming: some), false),
+            ("details-reason", Stage(.green, channels: 8, incoming: some), false),
+            ("details-microphone", Stage(.microphoneDenied, channels: 2), false),
         ]
         // Some reasons only show when it is certain that they do not go away by themselves.
         var isTooHigh = draw(pages, after: 6, folder)
@@ -56,8 +60,8 @@ enum DemoPictures {
         exit(isTooHigh ? 1 : 0)
     }
 
-    /// Only a few at a time: somebody may be using this computer for something else. `true`: one of them is too
-    /// high.
+    /// Only a few at a time: somebody may be using this computer for something else. `true`: one of them is
+    /// too high.
     private static func draw(
         _ pages: [(name: String, stage: Demo.Stage, showsMore: Bool)], after seconds: Double, _ folder: URL
     ) -> Bool {
@@ -80,6 +84,7 @@ enum DemoPictures {
                 prepare(page.name, page.stage.model)
                 for appearance in [NSAppearance.Name.aqua, .darkAqua] {
                     let view = RootView(model: page.stage.model, showsMore: page.showsMore)
+                        .environment(\.detailsPlace, .inside)
                     let shade = appearance == .aqua ? "light" : "dark"
                     let height = draw(
                         view, folder.appending(path: "\(page.name)-\(shade).png"),
@@ -103,7 +108,17 @@ enum DemoPictures {
             // With what the user learns before the card gets another name, and too few channels.
             model.draft.name = "Hall"
             model.draft.channels = 4
+        case "status-8-hint": model.press(.sending, 1)
+        case "change-clock":
+            model.beginChange()
+            (model.clockDevice, model.givesClock) = ("two", true)
         case "choice-by-hand": model.chooseByHand()
+        case "status-8-incoming": model.press(.receiving, 2)
+        case "status-64-incoming": model.press(.receiving, 3)
+        case "details-own": model.click(.own(0))
+        case "details-incoming": model.click(.incoming(0))
+        case "details-reason": model.details = .side(.receiving)
+        case "details-microphone": model.details = .side(.sending)
         default: break
         }
     }
@@ -126,7 +141,7 @@ enum DemoPictures {
             if let context = NSGraphicsContext(bitmapImageRep: picture) {
                 NSGraphicsContext.saveGraphicsState()
                 NSGraphicsContext.current = context
-                NSColor.windowBackgroundColor.setFill()
+                Look.window.setFill()
                 hosting.bounds.fill()
                 NSGraphicsContext.restoreGraphicsState()
             }

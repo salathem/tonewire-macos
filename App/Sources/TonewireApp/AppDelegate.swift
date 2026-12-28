@@ -19,6 +19,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     private var activity: (any NSObjectProtocol)?
     private var signals: (any DispatchSourceSignal)?
     private var hasEnded = false
+    private let mouse = Mouse()
     #if DEMO
     /// Says what it would show, instead of showing anything.
     var says: ((String) -> Void)?
@@ -33,6 +34,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         activity = ProcessInfo.processInfo.beginActivity(
             options: [.userInitiated, .latencyCritical], reason: "Sound goes into the network")
         NSApp.mainMenu = Self.mainMenu()
+        mouse.watch()
+        model.takeClick = { [mouse] in mouse.takeClick() }
         addIcon()
         only?.listen(
             show: { [weak self] in DispatchQueue.main.async { self?.show() } },
@@ -118,6 +121,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             let new = NSWindow(contentViewController: NSHostingController(rootView: RootView(model: model)))
             new.title = "Tonewire"
             new.styleMask = [.titled, .closable, .miniaturizable]
+            new.titlebarAppearsTransparent = true
+            new.backgroundColor = Look.window
             new.isReleasedWhenClosed = false
             new.isRestorable = false
             new.delegate = self
@@ -134,7 +139,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         window?.orderFrontRegardless()
     }
 
-    func windowWillClose(_: Notification) { look(every: 1) }
+    func windowWillClose(_: Notification) {
+        model.releaseCue()
+        model.details = nil
+        look(every: 1)
+    }
+
+    /// Nobody can hold a button of a window that is not in front.
+    func windowDidResignKey(_: Notification) { model.releaseCue() }
 
     /// Another window covers it, or it is on another desktop. Then nobody sees the bars.
     func windowDidChangeOcclusionState(_: Notification) {

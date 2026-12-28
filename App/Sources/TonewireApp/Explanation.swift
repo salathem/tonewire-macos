@@ -119,52 +119,12 @@ extension Light {
     /// Everything works.
     var isFine: Bool { self == .green || self == .yellow }
 
-    var color: Color {
-        switch self {
-        case .green: .green
-        case .yellow: .yellow
-        case .orange: .orange
-        }
-    }
-
-    /// In the window. Whoever does not see the colors sees the difference all the same.
-    var symbol: String {
-        switch self {
-        case .green: "checkmark"
-        case .yellow: "metronome"
-        case .orange(let reason): reason.isWaiting ? "hourglass" : "exclamationmark"
-        }
-    }
-
     /// In the menu bar, where everything has the same color: full, empty, or a triangle.
     var menuSymbol: String {
-        switch self {
-        case .green: "waveform.circle.fill"
+        switch FieldContent.Lamp(self) {
+        case .green, .off: "waveform.circle.fill"
         case .yellow: "waveform.circle"
         case .orange: "exclamationmark.triangle"
-        }
-    }
-}
-
-extension IncomingState {
-    /// The small light of a stream, again also without colors.
-    var symbol: String {
-        switch self {
-        case .playing: "checkmark.circle.fill"
-        case .tooFewInputs: "circle.lefthalf.filled"
-        case .silent: "speaker.slash.circle"
-        case .checking: "hourglass.circle"
-        case _ where isImpossible: "xmark.octagon.fill"
-        default: "exclamationmark.triangle.fill"
-        }
-    }
-
-    var color: Color {
-        switch self {
-        case .playing, .tooFewInputs: .green
-        case .silent, .checking: .secondary
-        case _ where isImpossible: .red
-        default: .orange
         }
     }
 }

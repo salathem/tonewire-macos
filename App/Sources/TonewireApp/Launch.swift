@@ -22,7 +22,11 @@ public enum Launch {
         guard case .goOn(let hadWindow) = only.claim(start) else { exit(0) }
         // After a crash macOS only starts the one again that it has started itself.
         if start == .byHand, login.state == .on, only.leave(to: LaunchAgent.start) { exit(0) }
-        let model = AppModel(Engine(store: store), login: login, memory: UserMemory())
+        let memory = UserMemory()
+        let clocks = SystemClocks(device: memory.clockDevice, networks: memory.clockNetworks)
+        let cue = SystemCue()
+        let engine = Engine(store: store, clocks: clocks, cue: cue)
+        let model = AppModel(engine, login: login, memory: memory, cue: cue, desk: clocks)
         run(AppDelegate(model, only: only, showsWindow: start != .byLaunchd || hadWindow))
     }
 

@@ -37,7 +37,8 @@ import TonewireTestSupport
         let (card, network) = (bench.card.now, bench.network.now)
         // Nothing is ever done twice.
         #expect(
-            card.openings == 1 && card.configurations == 0 && network.outlets == 1 && network.wakings == 0)
+            card.openings == 1 && card.configurations == 0 && network.outlets == 1
+                && bench.clocks.now.wakings == 0)
         #expect(bench.versions == [4_000_000_000])
     }
 
@@ -310,6 +311,37 @@ import TonewireTestSupport
         #expect(bench.network.now.open.isEmpty && !bench.card.isOpen && bench.light == .orange(.notSetUp))
     }
 
+    @Test("The clocks are needed where the setup says, also if it only listens") func clocks() {
+        let bench = Bench()
+        bench.run(1)
+        #expect(bench.clocks.now.interfaces == ["en7"])
+        bench.setup?.sends = false
+        bench.run(1)
+        bench.setup?.sendDelay = 50
+        bench.run(1)
+        #expect(bench.clocks.now.interfaces == ["en7"])
+        bench.setup?.interface = "en8"
+        bench.run(1)
+        bench.setup = nil
+        bench.run(1)
+        #expect(bench.clocks.now.interfaces == ["en7", "en8", nil])
+    }
+
+    @Test("One pause counts once, and every lost packet") func gaps() {
+        let bench = Bench(.test(channels: 16))
+        bench.run(20)
+        #expect(bench.report.gaps == OutgoingGaps())
+        bench.network.change {
+            $0.gaps = SendingGaps(stalls: 2, longestStall: 7_000_000, leftOut: 30, refused: 1)
+        }
+        bench.run(1)
+        let gaps = OutgoingGaps(stalls: 2, longestStall: 7_000_000, leftOut: 60, refused: 2)
+        #expect(bench.report.gaps == gaps && gaps.missing == 62)
+        bench.setup?.sends = false
+        bench.run(1)
+        #expect(bench.report.gaps == nil)
+    }
+
     @Test("The computer was asleep: it asks the network clock anew, and opens the card again if it is dead")
     func sleeps() {
         let bench = Bench()
@@ -317,10 +349,10 @@ import TonewireTestSupport
         bench.asleep = 8 * 3600 * FrameTime.second
         bench.card.change { $0.isMute = true }
         bench.run(1)
-        #expect(bench.network.now.wakings == 1)
+        #expect(bench.clocks.now.wakings == 1)
         bench.card.change { $0.isMute = false }
         bench.run(5)
-        #expect(bench.light == .green && bench.network.now.wakings == 1 && bench.network.now.outlets == 1)
+        #expect(bench.light == .green && bench.clocks.now.wakings == 1 && bench.network.now.outlets == 1)
         #expect(!bench.lights.contains { $0.time > 20 })
     }
 

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 The Tonewire authors
 
+import Synchronization
 import TonewireCore
 import TonewireNet
 
@@ -25,6 +26,7 @@ public final class NetworkToCard: BlockSink {
     /// For tests.
     let bridge: ClockBridge
     private let peaks = Peaks()
+    private let late = Atomic(0)
     /// `nil`: it takes all of them.
     private let onlySlot: Int?
 
@@ -32,7 +34,8 @@ public final class NetworkToCard: BlockSink {
     ///
     /// At first every channel of the card is silent, until somebody connects it.
     ///
-    /// All streams that go through the same one stay together to the frame, and all of them are equally late.
+    /// All streams that go through the same one stay together to the frame, and all of them are equally late. If
+    /// the `Receiver` has several timelines, every one of them needs its own.
     ///
     /// - Parameters:
     ///   - onlySlot: only this stream goes through. So it can have a delay of its own, and needs less memory.
@@ -95,6 +98,16 @@ public final class NetworkToCard: BlockSink {
     /// it gets near zero, a dropout is near too. 0: there was one. `nil`: nothing has been playing.
     public func takeLeastReserve() -> Int64? { bridge.takeLeastReserve() }
 
+    /// So many blocks of one millisecond have come since somebody last asked after the card would have needed them.
+    public func takeLate() -> Int { late.exchange(0, ordering: .relaxed) }
+
+    /// Tells the system that this slot will soon be used for the first time. Not for real-time threads.
+    public func prepare(slot: Int) {
+        guard onlySlot.map({ $0 == slot }) ?? (0..<Receiver.slots).contains(slot) else { return }
+        let first = onlySlot == nil ? slot * NetworkChannel.channelsPerSlot : 0
+        for channel in first..<first + NetworkChannel.channelsPerSlot { bridge.ring.prepare(channel) }
+    }
+
     public var status: BufferStatus { bridge.status(at: HostClock.now) }
 
     /// The highest level of this channel since somebody last asked. It is measured as the sound arrives, so there is
@@ -106,19 +119,24 @@ public final class NetworkToCard: BlockSink {
     public func take(_ block: borrowing SoundBlock) { take(block, now: HostClock.now) }
 
     func take(_ block: borrowing SoundBlock, now: Int64) {
+        if let onlySlot, !block.contains(onlySlot) { return }
         guard bridge.ring.begin(frames: SoundBlock.frames, time: block.time, now: now) else { return }
         defer { bridge.ring.end() }
+        if bridge.isTooLate { late.add(1, ordering: .relaxed) }
         let slots = onlySlot.map { $0..<$0 + 1 } ?? 0..<Receiver.slots
         for slot in slots {
             let audible = block.audibleChannels(in: slot)
+            let isHere = block.contains(slot)
             for channel in 0..<NetworkChannel.channelsPerSlot {
                 let index = slot * NetworkChannel.channelsPerSlot + channel
                 let place = (slot - slots.lowerBound) * NetworkChannel.channelsPerSlot + channel
                 if channel < audible, let sound = block.sound(in: slot, channel: channel) {
                     peaks.note(bridge.ring.write(place, from: sound, stride: 1), in: index)
-                } else {
+                } else if isHere {
                     // The receiver has already faded it out.
                     bridge.ring.writeSilence(place)
+                } else {
+                    bridge.ring.leaveOut(place)
                 }
             }
         }

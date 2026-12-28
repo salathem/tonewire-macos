@@ -12,7 +12,7 @@ final class Sending {
     let meter: LevelMeter
     let outlet: any StreamOutlet
 
-    init(_ setup: Setup, lastVersion: UInt64, _ open: (_ interface: String) -> any StreamOutlet) {
+    init(_ setup: Setup, lastVersion: UInt64, _ parts: Worker.Parts) {
         streams = setup.streams(lastVersion: lastVersion)
         // A setup that is not valid never comes here, and these numbers always work.
         toNetwork = CardToNetwork(rate: Double(FrameTime.rate), channels: setup.channels)!
@@ -21,11 +21,11 @@ final class Sending {
             toNetwork.connect(channel, to: NetworkChannel(card: channel)!)
         }
         meter = LevelMeter(toNetwork)
-        outlet = open(setup.interface)
+        outlet = parts.openOutlet(setup.interface)
         // At once, and whether there is sound or not: whoever listens at the other end should always find
         // them.
         for (slot, stream) in streams.enumerated() {
-            outlet.begin(stream, from: toNetwork.source(for: slot)!)
+            outlet.begin(stream, from: parts.tap(toNetwork.source(for: slot)!, slot))
         }
         setDelay(setup.sendDelay)
     }

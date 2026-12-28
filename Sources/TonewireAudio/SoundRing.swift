@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 The Tonewire authors
 
+import Darwin
 import Synchronization
 
 /// The memory between two real-time threads, and everything that the writing one does with it.
@@ -69,6 +70,9 @@ final class SoundRing: Sendable {
     private nonisolated(unsafe) let writer: UnsafeMutablePointer<Writer>
     private nonisolated(unsafe) let states: UnsafeMutablePointer<Channel>
     private nonisolated(unsafe) let sound: UnsafeMutablePointer<Float>
+    /// By channel: so many frames still have to be silent until nothing old is left in it. After that nobody
+    /// touches it.
+    private nonisolated(unsafe) let rests: UnsafeMutablePointer<Int>
     private nonisolated(unsafe) let blocks: UnsafeMutablePointer<Block>
     private let written = Atomic(0)
     private let taken = Atomic(0)
@@ -92,8 +96,11 @@ final class SoundRing: Sendable {
         writer.initialize(to: Writer())
         states = .allocate(capacity: channels)
         states.initialize(repeating: Channel(), count: channels)
-        sound = .allocate(capacity: channels * (size + margin))
-        sound.initialize(repeating: 0, count: channels * (size + margin))
+        // Zero from the beginning, and the system only gives real memory for what somebody uses.
+        let count = channels * (size + margin)
+        sound = calloc(count, MemoryLayout<Float>.stride)!.bindMemory(to: Float.self, capacity: count)
+        rests = .allocate(capacity: channels)
+        rests.initialize(repeating: 0, count: channels)
         blocks = .allocate(capacity: Self.blockLimit)
         blocks.initialize(repeating: Block(), count: Self.blockLimit)
     }
@@ -101,7 +108,8 @@ final class SoundRing: Sendable {
     deinit {
         writer.deallocate()
         states.deallocate()
-        sound.deallocate()
+        Darwin.free(sound)
+        rests.deallocate()
         blocks.deallocate()
     }
 
@@ -172,6 +180,7 @@ final class SoundRing: Sendable {
             done += count
         }
         states[channel].isGood = isGood
+        rests[channel] = size
         if isGood { repeatBeginning(of: ring) }
         return isGood ? peak : 0
     }
@@ -182,7 +191,24 @@ final class SoundRing: Sendable {
         let ring = samples(of: channel)
         for frame in frames(of: writer.pointee.block) { ring[frame & (size - 1)] = 0 }
         states[channel].isGood = true
+        rests[channel] = size
         repeatBeginning(of: ring)
+    }
+
+    /// Nobody uses this channel at the moment. It fades out like one that is missing. Once it has been silent all
+    /// the way round, it is not touched any more until somebody writes into it again.
+    func leaveOut(_ channel: Int) {
+        guard writer.pointee.isWriting, writer.pointee.hasRoom, (0..<channels).contains(channel) else { return }
+        if rests[channel] > 0 { rests[channel] -= writer.pointee.block.frames }
+        if rests[channel] <= 0 { rests[channel] = Self.untouched }
+    }
+    private static let untouched = -1
+
+    /// The writer will soon use this channel for the first time. If its memory is already there then, a real-time
+    /// thread need not wait for the system. Only as long as nobody has ever used it.
+    func prepare(_ channel: Int) {
+        let samples = samples(of: channel)
+        for frame in stride(from: 0, to: size + margin, by: 4096) { samples[frame] = 0 }
     }
 
     func end() {
@@ -191,7 +217,7 @@ final class SoundRing: Sendable {
         w.pointee.isWriting = false
         defer { gate.leave() }
         guard w.pointee.hasRoom else { return }
-        for channel in 0..<channels {
+        for channel in 0..<channels where rests[channel] != Self.untouched {
             let state = states[channel]
             if !state.isGood || state.mirrored > 0 || !state.fade.isOpen(after: fadeFrames) { smooth(channel) }
         }
@@ -270,6 +296,12 @@ final class SoundRing: Sendable {
     }
 
     // MARK: - The reader
+
+    /// The first frame of the block that is being written. `nil`: it does not go on where the last one ended.
+    var frame: Int? {
+        writer.pointee.isWriting && writer.pointee.hasRoom && !writer.pointee.isNewRun
+            ? writer.pointee.block.frame : nil
+    }
 
     /// The next block that nobody has taken yet.
     func takeBlock() -> Block? {

@@ -9,7 +9,8 @@
 #   Driver/test.sh plain|memory|threads|package       only one part
 #   Driver/test.sh measure                            how long a call takes, and how much memory it needs
 #
-#   plain     the bundle as it is installed, the clock over 30 days, and all nonsense that could be in storage
+#   plain     the bundle as it is installed. And from the inside: the clock over 30 days and with somebody who
+#             leads it, and all nonsense that could be in storage
 #   memory    with a sanitizer for memory and undefined behavior
 #   threads   with a sanitizer for threads
 #   package   the scripts for an installer, in a folder to throw away
@@ -63,9 +64,10 @@ inside() {   # folder, sanitizer or nothing, "short" or nothing
 
 plain() {
     echo "-- The bundle as it is installed"
+    mkdir -p "$B/plain" || exit 1
+    inside "$B/plain" ""
     check "$B/plain" "" "" 1000000 empty
     program "$B/plain" ""
-    inside "$B/plain" ""
 }
 memory() {
     echo "-- With a sanitizer for memory and undefined behavior"
@@ -77,6 +79,7 @@ threads() {
     # With a short gap many more names fit in, and the card comes and goes in the middle of everything.
     echo "-- With a sanitizer for threads"
     check "$B/threads" thread 2 100000 broken
+    inside "$B/threads" thread short
 }
 package() {
     echo "-- The parts of an installer"
@@ -94,5 +97,5 @@ measure() {
 case "$1" in
     plain|memory|threads|package|measure) $1 ;;
     "") plain && memory && threads && package && echo "ok: all parts" ;;
-    *) sed -n '5,17p' "$0"; exit 1 ;;
+    *) sed -n '5,18p' "$0"; exit 1 ;;
 esac

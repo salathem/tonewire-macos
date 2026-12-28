@@ -54,22 +54,20 @@ import TonewireTestSupport
     @Test func keepsTrackOfSequenceNumbers() {
         var log = SequenceLog()
         log.start(at: 65_534)
-        #expect(log.take(65_535) == .new && log.take(0) == .new && log.missing == 0)
-        // 1 and 2 are missing, 2 arrives late, then once more.
-        #expect(log.take(3) == .new && log.missing == 2)
+        #expect(log.take(65_535) == .new && log.take(0) == .new)
+        // 1 and 2 are missing. 2 arrives late, then once more.
+        #expect(log.take(3) == .new)
         #expect(log.take(2) == .late && log.take(2) == .stale && log.take(3) == .stale)
-        #expect(log.missing == 1)
         // Older than the start.
-        #expect(log.take(65_000) == .stale && log.missing == 1)
-        #expect(log.take(1) == .late && log.missing == 0)
+        #expect(log.take(65_000) == .stale)
+        #expect(log.take(1) == .late)
         // Over several rounds: a number that was here once never looks like a repeat later.
         for i in 4..<200_000 where log.take(UInt16(truncatingIfNeeded: i)) != .new {
             Issue.record("\(i)")
         }
-        #expect(log.missing == 0)
-        #expect(log.take(UInt16(truncatingIfNeeded: 200_000 + 5000)) == .new && log.missing == 5000)
+        #expect(log.take(UInt16(truncatingIfNeeded: 200_000 + 5000)) == .new)
         // The skipped ones are not mistaken for those of an earlier round when they arrive late.
-        #expect(log.take(UInt16(truncatingIfNeeded: 200_000 + 4990)) == .late && log.missing == 4999)
+        #expect(log.take(UInt16(truncatingIfNeeded: 200_000 + 4990)) == .late)
     }
 
     @Test func remembersTheSmallestOfTheLastTwoSeconds() {

@@ -13,12 +13,12 @@ func found(
     _ name: String = "Mix", _ group: String = "239.69.40.1", port: UInt16 = 5004, channels: Int = 2,
     rate: Int = 48_000, format: SampleFormat = .l24, payloadType: UInt8 = 98, formats: Int = 1,
     source: String = "192.0.2.50", seenRecently: Bool = true, session: UInt64? = nil, origin: String? = nil,
-    heard: Int64 = 0
+    clock: String? = nil, heard: Int64 = 0
 ) -> AnnouncementList.Entry {
     AnnouncementList.Entry(
         stream: Announcement.Stream(
             name: name, group: group, port: port, channels: channels, rate: rate, format: format,
-            payloadType: payloadType, offeredFormats: formats),
+            payloadType: payloadType, offeredFormats: formats, clock: clock),
         source: address(source), seenRecently: seenRecently,
         identity: session.map { Announcement.Identity(session: $0, origin: origin ?? source) }, heard: heard)
 }
@@ -114,7 +114,8 @@ func found(
     func wanted() throws {
         let setup = Setup.test()
         let all = [
-            found(), found(format: .l16, payloadType: 96, formats: 2),
+            found(), found(clock: "ptp=IEEE1588-2008:00-00-5E-FF-FE-00-53-01:0"),
+            found(format: .l16, payloadType: 96, formats: 2),
             found(session: .max, origin: "192.0.2.51"),
             found(session: 0, origin: ""),
         ]
@@ -261,7 +262,7 @@ func found(
         // The blocks of the card are as large as these delays allow.
         for (sending, receiving, frames) in [
             (10, [10], 128), (3, [10], 32), (4, [10], 64), (10, [3], 32), (10, [5], 64), (50, [50], 256),
-            (100, [500, 4], 32),
+            (100, [500, 4], 32), (100, [9], 64), (100, [19], 128), (100, [20], 256),
         ] {
             #expect(
                 SoundDelay.cardFrames(sending: sending, receiving: receiving) == frames,

@@ -3,6 +3,8 @@
 
 import AppKit
 import Observation
+import TonewireAudio
+import TonewireCore
 import TonewireEngine
 import TonewireNet
 
@@ -20,9 +22,13 @@ import TonewireNet
 
     /// A question or a message above the page.
     enum Notice: Equatable {
-        case change, notSaved, loginNeedsApproval, loginFailed
+        case notSaved, loginNeedsApproval, loginFailed
+        /// The new setup would do that. Nothing is changed yet.
+        case interrupts(Interruption)
         /// Somebody is listening to this one.
         case remove(IncomingStream)
+        /// There is no network right now that could get the clock.
+        case clockNotGiven
     }
 
     private(set) var page: Page
@@ -30,6 +36,11 @@ import TonewireNet
     var draft: SetupDraft
     /// Only on the page for changes.
     var startsAtLogin = false
+    /// Also only there: the device that gives us the clock, and whether we give it to the network.
+    var clockDevice: String?
+    var givesClock = false
+    private(set) var clockDevices: [SoundDevice] = []
+    private var clock: ClockStatus?
     private(set) var report: Report
     /// What the bars show. They fall slowly, so that an eye can follow.
     @ObservationIgnored let board = LevelBoard()
@@ -37,8 +48,31 @@ import TonewireNet
     /// The description of this stream was just copied.
     private(set) var copied: String?
 
-    /// The stream in this slot is being given another delay.
-    private(set) var editedSlot: Int?
+    /// The two halves of the window.
+    private(set) var sending: FieldContent
+    private(set) var receiving: FieldContent
+    /// What lies above them.
+    var details: Detail? { didSet { if details != oldValue { lookAtFields() } } }
+    /// What was closed last, and when.
+    @ObservationIgnored private var dismissed: (detail: Detail, time: TimeInterval)?
+    /// Only tests have others.
+    @ObservationIgnored var takeClick: () -> Mouse.Click = { .other }
+    @ObservationIgnored var time: () -> TimeInterval = { Mouse.now }
+    #if DEMO
+    /// Hears about every time that something opens or closes, and why.
+    @ObservationIgnored var tellsAboutDetails: ((String) -> Void)?
+    #endif
+    @ObservationIgnored private var seen = Seen()
+    @ObservationIgnored private var shownIncoming = Incoming()
+
+    // To listen to a single channel. `heard`: somebody presses its headphones.
+    private(set) var heard: Heard?
+    private(set) var cueDevices: [SoundDevice] = []
+    private(set) var cueProblem: String?
+    private(set) var cueState: CueState?
+    /// The one that somebody has chosen, perhaps long ago. It stays chosen if it is not there.
+    var cueDevice: String? { didSet { if cueDevice != oldValue { chooseCue() } } }
+    var cueVolume: Double { didSet { if cueVolume != oldValue { storeCueVolume() } } }
 
     /// Only on the page to choose from.
     private(set) var choices: [FoundStream] = []
@@ -57,18 +91,37 @@ import TonewireNet
     @ObservationIgnored private let names = ProgramNames()
     @ObservationIgnored private var isSearching = false
     @ObservationIgnored private var sinceReport = 0.0
+    @ObservationIgnored private let cue: (any Cue)?
+    @ObservationIgnored private let desk: (any ClockDesk)?
+    @ObservationIgnored private var sinceCueHint = 0.0
+    private static let hintTime = 5.0
+    @ObservationIgnored private var sincePress = 0.0
+    /// In seconds. Nobody has to read anything about less.
+    private static let moment = 0.3
 
     init(
         _ engine: Engine, login: any LoginItem, memory: any AppMemory,
+        cue: (any Cue)? = nil, desk: (any ClockDesk)? = nil,
         findInterfaces: @escaping @Sendable () -> [WiredInterface] = WiredInterface.all,
         pasteboard: NSPasteboard = .general, show: @escaping (URL) -> Void = { NSWorkspace.shared.open($0) }
     ) {
         (self.pasteboard, self.show) = (pasteboard, show)
         (self.engine, self.login, self.memory, self.findInterfaces) = (engine, login, memory, findInterfaces)
-        report = engine.report
+        let report = engine.report
+        self.report = report
+        sending = .sending(report, seen: Seen(), hasEverPlayed: memory.hasEverPlayed)
+        receiving = .receiving(report, engine.incoming, seen: Seen(), isUnreadable: engine.hasLostIncoming)
+        (self.cue, self.desk) = (cue, desk)
+        cueDevice = memory.cueDevice
+        cueVolume = memory.cueVolume ?? CueVolume.usual
+        cueDevices = cue?.devices ?? []
         draft = SetupDraft(engine.setup)
         page =
             engine.setup == nil ? .setup(isFirst: true) : memory.hasAskedAboutLogin ? .status : .loginQuestion
+        cue?.choose(cueDevice)
+        cue?.volume = cueVolume
+        desk?.follow(memory.clockDevice)
+        clock = desk?.status
     }
 
     var hasLostSetup: Bool { engine.hasLostSetup }
@@ -83,27 +136,77 @@ import TonewireNet
     /// Often while somebody sees the window, otherwise now and then. `seconds`: since the last time. 0: at
     /// once.
     func look(after seconds: Double) {
-        var levels = [LevelBoard.Place.outgoing: engine.takeLevels()]
-        for (slot, new) in engine.takeIncomingLevels() { levels[.incoming(slot)] = new }
-        board.show(levels.reduce(into: [:]) { all, one in
-            all[one.key] = Self.fall(board.bars[one.key] ?? [], to: one.value, after: seconds)
-        })
+        board.show([
+            .sending: Self.fall(board.levels[.sending] ?? [], to: engine.takeLevels(), after: seconds),
+            .receiving: Self.fall(board.levels[.receiving] ?? [], to: takeIncomingLevels(), after: seconds),
+        ])
+        if heard != nil { listenOn(after: seconds) }
         // Nobody reads as fast as the bars move.
         sinceReport += seconds
         guard seconds == 0 || sinceReport >= 0.25 else { return }
         sinceReport = 0
         let new = engine.report
+        let isNews = seconds == 0 || new != report || shownIncoming != engine.incoming
         // Only what is really new: otherwise the whole window would be drawn again every time.
         if new != report { report = new }
         let playing = names.text(report.programs)
         if playing != programs { programs = playing }
+        if report.isSounding, !memory.hasEverPlayed { memory.hasEverPlayed = true }
+        if isNews { lookAtFields() }
+        lookAtDevices()
+        lookAtCue(after: seconds)
         guard page == .choice else { return }
         let (choices, problem) = (engine.choices, engine.searchProblem)
         if choices != self.choices { self.choices = choices }
         if problem != searchProblem { searchProblem = problem }
     }
 
-    var bars: [Double] { board.bars[.outgoing] ?? [] }
+    /// By input of the card.
+    private func takeIncomingLevels() -> [Float] {
+        var all = [Float](repeating: 0, count: engine.setup?.channels ?? 0)
+        let levels = engine.takeIncomingLevels()
+        for stream in engine.incoming.streams {
+            for (channel, level) in (levels[stream.slot] ?? []).enumerated() {
+                let input = stream.firstInput - 1 + channel
+                if input < all.count { all[input] = level }
+            }
+        }
+        return all
+    }
+
+    private func lookAtFields() {
+        shownIncoming = engine.incoming
+        noteSeen()
+        let new = (
+            FieldContent.sending(report, seen: seen, hasEverPlayed: memory.hasEverPlayed),
+            FieldContent.receiving(report, engine.incoming, seen: seen, isUnreadable: hasLostIncoming)
+        )
+        if new.0 != sending { sending = new.0 }
+        if new.1 != receiving { receiving = new.1 }
+    }
+
+    /// Somebody looks at the details, so these numbers are no news any more.
+    private func noteSeen() {
+        switch details {
+        case .stream(.own, _), .side(.sending):
+            (seen.stalls, seen.leftOut) = (report.gaps?.stalls ?? 0, report.gaps?.missing ?? 0)
+        case .stream(.incoming(let slot), _):
+            guard let one = report.incoming.first(where: { $0.stream.slot == slot }) else { return }
+            (seen.late[slot], seen.lost[slot]) = (one.late, one.lost)
+        case .side(.receiving):
+            for one in report.incoming {
+                (seen.late[one.stream.slot], seen.lost[one.stream.slot]) = (one.late, one.lost)
+            }
+        default: break
+        }
+        // Whoever counts from the beginning again has news again.
+        for one in report.incoming {
+            seen.late[one.stream.slot] = min(seen.late[one.stream.slot] ?? 0, one.late)
+            seen.lost[one.stream.slot] = min(seen.lost[one.stream.slot] ?? 0, one.lost)
+        }
+        seen.stalls = min(seen.stalls, report.gaps?.stalls ?? 0)
+        seen.leftOut = min(seen.leftOut, report.gaps?.missing ?? 0)
+    }
 
     private static func fall(_ bars: [Double], to levels: [Float], after seconds: Double) -> [Double] {
         let old = bars.count == levels.count ? bars : levels.map { _ in 0 }
@@ -156,28 +259,204 @@ import TonewireNet
             : Words.inputSeveral.with(inputs.lowerBound, inputs.upperBound)
     }
 
-    /// At least one number for a delay is on the page, so it must be said what it stands for.
-    var showsDelay: Bool { report.outgoingDelay != nil || report.incoming.contains { $0.delay != nil } }
-
-    /// From nanoseconds.
-    static func milliseconds(_ time: Int64) -> String {
-        (Double(time) / 1e6).formatted(.number.precision(.fractionLength(1)))
+    static func address(_ group: UInt32, _ port: UInt16) -> String {
+        // As a text, because nobody writes a port with a separator.
+        Words.addressIs.with(IPv4.text(group), "\(port)")
     }
 
-    /// How a stream is doing: its delay, how much of it was left at least, and what came too late or never.
-    static func numbers(_ report: IncomingReport) -> String {
-        let none = "–"
-        return Words.numbers.with(
-            report.delay.map(milliseconds) ?? none, report.leastReserve.map(milliseconds) ?? none,
-            report.late,
-            report.lost)
+    /// From nanoseconds.
+    static func withUnit(_ time: Int64?) -> String {
+        guard let time else { return "–" }
+        return (Double(time) / 1e6).formatted(.number.precision(.fractionLength(1))) + " ms"
+    }
+
+    /// `nil`: nobody has counted.
+    static func count(_ number: Int?) -> String { number.map { "\($0)" } ?? "–" }
+
+    /// Where the clock comes from, and where it goes.
+    var clockText: String {
+        guard let clock else {
+            let isFromNetwork = report.light == .green && report.setup?.sends == true
+            return (isFromNetwork ? Words.clockNetwork : .clockOwn).text
+        }
+        let device = memory.clockDeviceName ?? memory.clockDevice ?? ""
+        // As long as another clock counts, it does not matter how our own device is.
+        if clock.source == .network { return Words.clockNetwork.text }
+        let own = Words.clockOwn.text
+        let source = switch clock.device {
+        case .missing: own + " · " + Words.clockDeviceMissing.with(device)
+        case .failed(let number): own + " · " + Words.clockDeviceFails.with(device, Int(number))
+        default: clock.source == .device ? Words.clockFrom.with(device) : own
+        }
+        return switch clock.giving {
+        case .off, .notNeeded: source
+        case .listening: source + " · " + Words.clockListens.text
+        case .giving: source + " · " + Words.clockIsGiven.text
+        case .impossible: source + " · " + Words.clockIsNotGiven.text
+        }
+    }
+
+    var hasClockDesk: Bool { desk != nil }
+    /// The one that was chosen before, if it is not there.
+    var missingClockDevice: String? {
+        guard let clockDevice, !clockDevices.contains(where: { $0.id == clockDevice }) else { return nil }
+        return clockDevice == memory.clockDevice ? memory.clockDeviceName ?? clockDevice : clockDevice
+    }
+    /// It is about to be turned on in a network that nobody can recognise the next time.
+    var forgetsClock: Bool {
+        givesClock && desk?.canBeRemembered == false && draft.interface == engine.setup?.interface
+    }
+
+    /// After the setup, because that one says which network it is about.
+    private func changeClock(from interface: String?) {
+        guard let desk else { return }
+        if clockDevice != desk.followed {
+            desk.follow(clockDevice)
+            memory.clockDeviceName = clockDevices.first { $0.id == clockDevice }?.name
+            memory.clockDevice = clockDevice
+        }
+        // Another interface is another network, and it only counts where somebody has turned it on.
+        if let new = engine.setup, givesClock != desk.isGiving || givesClock && new.interface != interface {
+            desk.give(givesClock, on: new.interface)
+        }
+        clock = desk.status
+    }
+
+    // MARK: - Listening to a channel
+
+    var hasCue: Bool { cue != nil }
+    /// Something is chosen to listen with.
+    var canHear: Bool { cue != nil && cueDevice != nil }
+    var cueDeviceName: String? { memory.cueDeviceName }
+
+    /// Somebody presses the headphones of this channel. The first one is 1.
+    func press(_ side: Side, _ channel: Int) {
+        guard let source = source(side, channel), let cue else { return }
+        guard canHear else {
+            (cueProblem, sinceCueHint) = (Words.listenChooseFirst.text, 0)
+            return
+        }
+        heard = Heard(side: side, channel: channel)
+        (cueProblem, cueState, sincePress) = (nil, nil, 0)
+        cue.press(side == .sending ? .sent : .received, source)
+        listenOn(after: 0)
+    }
+
+    static func text(_ heard: Heard) -> String {
+        Words.hearsChannel.with(
+            heard.channel, (heard.side == .sending ? Words.delaySending : .delayReceiving).text)
+    }
+
+    /// Not if somebody already presses another one.
+    func letGo(_ side: Side, _ channel: Int) {
+        if heard == Heard(side: side, channel: channel) { releaseCue() }
+    }
+
+    /// Also if the window closes, or if it is no longer in front: whoever cannot see it should not hear it
+    /// either.
+    func releaseCue() {
+        guard heard != nil else { return }
+        (heard, cueState) = (nil, nil)
+        cue?.release()
+    }
+
+    /// Whoever cannot press and hold, for example with a screen reader.
+    func listenBriefly(_ side: Side, _ channel: Int) {
+        press(side, channel)
+        Task {
+            try? await Task.sleep(for: .seconds(2))
+            letGo(side, channel)
+        }
+    }
+
+    private func source(_ side: Side, _ channel: Int) -> NetworkChannel? {
+        guard side == .receiving else {
+            return NetworkChannel(slot: (channel - 1) / 8, channel: (channel - 1) % 8)
+        }
+        guard let stream = engine.incoming.streams.first(where: { $0.inputs.contains(channel) }) else {
+            return nil
+        }
+        return NetworkChannel(slot: stream.slot, channel: channel - stream.firstInput)
+    }
+
+    private func chooseCue() {
+        releaseCue()
+        cueProblem = nil
+        cue?.choose(cueDevice)
+        // Nobody knows how loud another one is.
+        cueVolume = CueVolume.usual
+        memory.cueDevice = cueDevice
+        memory.cueDeviceName = cueDevices.first { $0.id == cueDevice }?.name
+    }
+
+    private func storeCueVolume() {
+        cue?.volume = cueVolume
+        memory.cueVolume = cueVolume
+    }
+
+    private func lookAtDevices() {
+        if let desk {
+            if case let new = desk.status, new != clock { clock = new }
+            if desk.takeRefusal() { notice = .clockNotGiven }
+            // It can also learn by itself which network this is.
+            if case let new = desk.networks, new != memory.clockNetworks { memory.clockNetworks = new }
+        }
+        if let all = cue?.devices, all != cueDevices { cueDevices = all }
+        if case .setup = page, let all = desk?.devices, all != clockDevices { clockDevices = all }
+    }
+
+    /// Somebody presses.
+    private func listenOn(after seconds: Double) {
+        guard let cue, let heard else { return }
+        cue.keepAlive()
+        sincePress += seconds
+        let new: CueState? = switch cue.status {
+        case .playing: .playing
+        // Usually that takes a moment only the first time. If nothing comes on this channel, nobody has to
+        // wait.
+        case .waiting where sincePress >= Self.moment && comes(heard): .waiting
+        default: nil
+        }
+        if new != cueState { cueState = new }
+    }
+
+    /// Something should be heard there, be it only silence.
+    private func comes(_ heard: Heard) -> Bool {
+        heard.side == .sending ? report.isSending : receiving.bar(on: heard.channel)?.health == .fine
+    }
+
+    private func lookAtCue(after seconds: Double) {
+        guard let cue else { return }
+        guard heard != nil else {
+            // It stays long enough to read it, also after a short press.
+            sinceCueHint += max(seconds, 0.25)
+            if cueProblem != nil, sinceCueHint >= Self.hintTime { cueProblem = nil }
+            return
+        }
+        sinceCueHint = 0
+        let problem: String? = switch cue.status {
+        case .missing: Words.cueMissing.text
+        case .taken: Words.cueTaken.text
+        case .failed(let number): Words.cueFails.with(Int(number))
+        default: nil
+        }
+        if problem != cueProblem { cueProblem = problem }
     }
 
     // MARK: - Clicking: the setup
 
-    /// The first time, and after every change.
+    /// The first time, and after every change. It only asks if somebody would hear that.
     func finish() {
         guard let setup = draft.setup else { return }
+        if page == .setup(isFirst: false), let interruption = engine.interruption(by: setup) {
+            notice = .interrupts(interruption)
+        } else { apply() }
+    }
+
+    func apply() {
+        guard let setup = draft.setup else { return }
+        let interface = engine.setup?.interface
+        notice = nil
         do {
             try engine.change(to: setup)
         } catch {
@@ -187,16 +466,20 @@ import TonewireNet
         report = engine.report
         let isFirst = page == .setup(isFirst: true)
         page = memory.hasAskedAboutLogin ? .status : .loginQuestion
-        if !isFirst { changeLogin() }
+        if !isFirst {
+            changeLogin()
+            changeClock(from: interface)
+        }
     }
 
-    /// First it warns that the sound will pause.
-    func askToChange() { notice = .change }
-
+    /// Whoever only looks around changes nothing.
     func beginChange() {
-        notice = nil
+        (notice, details) = (nil, nil)
+        releaseCue()
         draft = SetupDraft(engine.setup)
         startsAtLogin = login.state != .off
+        (clockDevice, givesClock) = (desk?.followed, desk?.isGiving ?? false)
+        clockDevices = desk?.devices ?? []
         page = .setup(isFirst: false)
     }
 
@@ -255,7 +538,55 @@ import TonewireNet
 
     // MARK: - Clicking: the streams
 
+    /// Shows more about it. Whoever clicks on it once more wants to be rid of that.
+    ///
+    /// macOS closes a popover by itself when the mouse goes down. It says so before the click is complete, or
+    /// only after it. So with the mouse it counts whether it was open when the mouse went down.
+    func open(_ detail: Detail) {
+        let click = takeClick()
+        var wasOpen = details == detail
+        if case .mouse(let down) = click, let dismissed, dismissed.detail == detail {
+            wasOpen = wasOpen || dismissed.time > down
+        }
+        #if DEMO
+        let closed = dismissed.map { "\($0.detail) at \($0.time)" } ?? "nothing"
+        let decision = wasOpen ? "closes" : "opens"
+        tellsAboutDetails?("\(click) on \(detail), closed before: \(closed) -> \(decision)")
+        #endif
+        dismissed = nil
+        details = wasOpen ? nil : detail
+    }
+
+    /// Somebody has clicked elsewhere, or pressed the escape key. Not if something else is already open.
+    func dismiss(_ detail: Detail) {
+        #if DEMO
+        let remark = details == detail ? "" : ", but it was not open any more"
+        tellsAboutDetails?("\(detail) is closed at \(time())\(remark)")
+        #endif
+        guard details == detail else { return }
+        details = nil
+        dismissed = (detail, time())
+    }
+
+    /// A stream, or an offer. `at`: the channel where somebody has clicked on its bar. `nil`: somewhere else.
+    func click(_ kind: FieldContent.Bar.Kind, at channel: Int? = nil) {
+        switch kind {
+        case .add: beginChoice()
+        case .turnOn:
+            // Only whoever says «Done» there really sends.
+            beginChange()
+            draft.onlyListens = false
+        case .own, .incoming:
+            let bars = sending.bars + receiving.bars
+            let begin = bars.first { $0.kind == kind }?.channels.lowerBound
+            guard let first = channel ?? begin else { return }
+            open(.stream(kind, at: first))
+        }
+    }
+
     func beginChoice() {
+        details = nil
+        releaseCue()
         (streamDraft, refusal) = (StreamDraft(), nil)
         page = .choice
         look(after: 0)
@@ -293,18 +624,16 @@ import TonewireNet
     /// Only asks if somebody would notice it at once.
     func askToRemove(_ report: IncomingReport) {
         if report.state.isPlaying, !self.report.programs.isEmpty {
-            notice = .remove(report.stream)
+            // A question on top of a popover would be one window too many.
+            (notice, details) = (.remove(report.stream), nil)
         } else { remove(report.stream) }
     }
 
     func remove(_ stream: IncomingStream) {
-        notice = nil
+        (notice, details) = (nil, nil)
         do throws(Engine.AddFailure) { try engine.remove(stream.slot) } catch { notice = .notSaved }
         look(after: 0)
     }
-
-    /// Shows where it can be changed, or hides that again.
-    func editDelay(of slot: Int) { editedSlot = editedSlot == slot ? nil : slot }
 
     /// `nil`: like all others.
     func change(delay: Int?, of stream: IncomingStream) {
@@ -312,6 +641,24 @@ import TonewireNet
         do throws(Engine.AddFailure) { try engine.change(delay: delay, of: stream.slot) } catch {
             notice = .notSaved
         }
+        look(after: 0)
+    }
+
+    /// Of everything that goes out.
+    func change(sendDelay: Int) {
+        change { $0.sendDelay = sendDelay }
+    }
+
+    func turnSendingOff() {
+        details = nil
+        change { $0.sends = false }
+    }
+
+    private func change(_ change: (inout Setup) -> Void) {
+        guard var setup = engine.setup else { return }
+        change(&setup)
+        guard setup != engine.setup else { return }
+        do { try engine.change(to: setup) } catch { notice = .notSaved }
         look(after: 0)
     }
 
@@ -326,3 +673,12 @@ import TonewireNet
         }
     }
 }
+
+/// Somebody presses the headphones of this channel. The first one is 1.
+struct Heard: Equatable {
+    var side: Side
+    var channel: Int
+}
+
+/// What somebody hears who presses.
+enum CueState { case waiting, playing }

@@ -236,6 +236,24 @@ extension LoopbackTests {
             #expect(await until { pace(speaker) == .network(clocks.name(0)) })
         }
 
+        /// While the cable is out, the clock goes. When the cable is back, the sender still runs in the time
+        /// of that clock, and says so.
+        @Test func theClockGoesWhileTheCableIsOut() async {
+            let clocks = LoopbackClocks([Device(1, ahead: today)])
+            let clock = clocks.follower()
+            let speaker = Speaker { $0.clock = clock }
+            defer { clocks.stop(); clock.stop(); speaker.sender.stop() }
+            clock.start()
+            speaker.sender.begin(.test(one, port), from: TestSource())
+            #expect(await until { pace(speaker) == .network(clocks.name(0)) })
+            speaker.pretence.unplugCable()
+            #expect(await until { speaker.state() == .problem(.noAddress) && pace(speaker) == .own })
+            clock.stop()
+            speaker.pretence.plugIn()
+            #expect(await until { speaker.state() == .sending })
+            #expect(await until(1) { pace(speaker) == .networkLost(clocks.name(0)) })
+        }
+
         /// It listens again and again, sends nothing while it does, and begins as soon as the address is
         /// free.
         @Test("Section 3: taken, until the other one has gone")

@@ -381,6 +381,70 @@ import TonewireTestSupport
         #expect(largestStep(bench.sound(0)) <= allowedStep(440, level: 0.5))
     }
 
+    /// What is missing shows in the timestamps, not in the numbers. Everything arrives on time here.
+    ///
+    /// `packets`: so many the timestamp jumps ahead after a while, and so many the number does.
+    @Test("What never came is counted by the timestamp, in packets of its length", arguments: [
+        (0, 0, 0), (13, 0, 13), (0, 13, 0), (13, 13, 13), (5, 13, 5), (1, 0, 1), (60, 0, 60), (60, 60, 60),
+    ], [48, 12])
+    func lostByTimestamp(_ jump: (time: Int64, number: UInt16, lost: Int), frames: Int) {
+        let talker = TestTalker(channels: 2, frames: frames)
+        let bench = ReceiverBench(talker, record: [0])
+        bench.talkers[0]!.isOn = false
+        var (frame, number) = (Int64(0), UInt16(65_000))
+        func send(_ seconds: Double) {
+            for _ in 0..<Int(seconds * 48_000) / frames {
+                bench.run(Double(frames) / 48_000)
+                bench.deliver(talker.bytes(frame, number))
+                frame += Int64(frames)
+                number &+= 1
+            }
+        }
+        send(2)
+        #expect(bench.state() == .playing && bench.status().lost == 0)
+        // The talker stood still for so long, and left out what it could not send in that time.
+        bench.run(Double(jump.time) * Double(frames) / 48_000)
+        frame += jump.time * Int64(frames)
+        number &+= jump.number
+        send(2)
+        #expect(bench.state() == .playing && bench.status().lost == jump.lost, "\(bench.status())")
+        #expect(bench.receiver.outages(in: 0).count == 0)
+    }
+
+    @Test("Two packets change places: nothing is lost, and nothing is counted twice") func swappedIsNotLost() {
+        let talker = TestTalker(channels: 1).with {
+            // Every tenth packet comes after the next two. Every hundredth never.
+            $0.delay = { packet, _ in packet % 100 == 50 ? nil : packet % 10 == 0 ? 2.3 : 0.2 }
+        }
+        let bench = ReceiverBench(talker)
+        bench.run(10)
+        #expect(bench.state() == .playing && (85...100).contains(bench.status().lost), "\(bench.status())")
+    }
+
+    @Test("A pause that somebody wanted is an outage. Nothing of it was lost", arguments: [1.5, 33, 70])
+    func aPauseIsNotLost(seconds: Double) {
+        let talker = TestTalker(channels: 1).with {
+            // The same SSRC, and the numbers and timestamps go on, as if it had sent all the time.
+            $0.delay = { _, second in (3..<3 + seconds).contains(second) ? nil : 0.2 }
+        }
+        for isAnew in [false, true] {
+            let bench = ReceiverBench(talker)
+            bench.run(3)
+            if isAnew {
+                // Or it only counts what it has really sent.
+                bench.talkers[0]!.isOn = false
+                bench.run(seconds)
+                bench.talkers[0] = bench.talkers[0]!.with {
+                    ($0.isOn, $0.delay) = (true, { _, _ in 0.2 })
+                    $0.sequenceNumber = 3000
+                }
+            } else { bench.run(seconds) }
+            bench.run(3)
+            #expect(bench.state() == .playing && bench.status().lost == 0, "\(bench.status())")
+            #expect(bench.receiver.outages(in: 0).count == 1)
+        }
+    }
+
     /// Afterwards an outage of two seconds must not look better than one of half a second.
     @Test func anOutageLeavesATrace() {
         let gaps = [1.5..<2.4, 3.0..<5.0, 6.0..<9.2]

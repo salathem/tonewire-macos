@@ -3,9 +3,9 @@
 
 import Darwin
 import Synchronization
-import TonewireAudio
 import TonewireCore
 import TonewireTestSupport
+@testable import TonewireAudio
 @testable import TonewireEngine
 @testable import TonewireNet
 
@@ -53,8 +53,51 @@ final class LoopbackNetwork: Sendable {
     // MARK: - For the engine
 
     /// Everything an engine works with. Only the card does not exist.
-    func parts(_ card: PretendedCard) -> Worker.Parts {
-        Worker.Parts(card: card, openOutlet: open, openInlet: listen, openSearch: search)
+    func parts(_ card: PretendedCard, _ clocks: any EngineClocks = NoClocks()) -> Worker.Parts {
+        Worker.Parts(card: card, openOutlet: open, openInlet: listen, openSearch: search, clocks: clocks)
+    }
+
+    /// The clocks of an app that only listens. Nobody gives a clock here, so nothing can go out.
+    func clocks() -> SystemClocks {
+        let outputs = PretendedOutputs()
+        return SystemClocks(AudioDeviceClock(uid: nil, outputs), DeviceList { [] }, []) { [self] _, _ in
+            Room(network: networkClock())
+        }
+    }
+
+    private struct Room: ClockRoom {
+        let network: NetworkClock
+        func start() { network.start() }
+        func stop() { network.stop() }
+        func wakeUp() { network.start() }
+        var clock: NetworkClock.Status { network.status }
+        func reading(at now: Int64) -> ClockEstimator.Clock? { network.clock(at: now) }
+        var leader: NetworkClockLeader.Status { .off }
+        func turnOn() -> Bool { false }
+        func turnOff() {}
+        var networks: Set<String> { [] }
+        var canBeRemembered: Bool { false }
+    }
+
+    private func networkClock() -> NetworkClock {
+        Self.mustBeLoopback()
+        return NetworkClock(NetworkClock.Source(
+            interface: Self.name, group: Self.clockGroup, ports: clockPorts, look: look))
+    }
+
+    /// Another program that has both ports of the clock for itself alone, until it is closed.
+    func takeClockPorts() -> [Int32] {
+        clockPorts.map { port in
+            let descriptor = Darwin.socket(AF_INET, SOCK_DGRAM, 0)
+            var place = GroupSocket.address(in_addr(s_addr: INADDR_ANY), port)
+            let works = withUnsafePointer(to: &place) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    bind(descriptor, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0
+                }
+            }
+            precondition(works, "Somebody else was faster")
+            return descriptor
+        }
     }
 
     @Sendable func listen(_: String, into fromNetwork: StreamInputs) -> any StreamInlet {
@@ -70,6 +113,7 @@ final class LoopbackNetwork: Sendable {
         let receiver: StreamReceiver
         let fromNetwork: StreamInputs
         func want(_ streams: [WantedStream]) { receiver.want(streams) }
+        func set(_ timings: [Receiver.Timing]) { receiver.set(timings) }
         func stop() { receiver.stop() }
         var status: [Int: ReceptionStatus] { receiver.status }
         func takePeak(of channel: NetworkChannel) -> Float { fromNetwork.takePeak(of: channel) }
@@ -91,9 +135,7 @@ final class LoopbackNetwork: Sendable {
         Self.mustBeLoopback()
         let place: @Sendable () -> UInt32?? = { [self] in place.withLock(\.self) }
         let interface = if_nametoindex(Self.name)
-        let clock = NetworkClock(NetworkClock.Source(
-            interface: Self.name, group: Self.clockGroup, ports: clockPorts,
-            look: { _ in place().map { NetworkPlace(interface: interface, address: $0) } }))
+        let clock = networkClock()
         clock.start()
         let setup = Transmission.Setup(
             interface: Self.name, clock: clock, listenFor: FrameTime.second / 2,
@@ -116,7 +158,6 @@ final class LoopbackNetwork: Sendable {
             sender.stop()
             clock.stop()
         }
-        func wakeUp() { clock.start() }
         var status: [UInt64: SendingStatus] { sender.status }
     }
 

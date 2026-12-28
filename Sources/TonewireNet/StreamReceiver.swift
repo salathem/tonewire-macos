@@ -13,12 +13,17 @@ public struct WantedStream: Equatable, Sendable {
     public var port: UInt16
     /// From an announcement, or entered by hand.
     public var expected: ExpectedStream
+    /// 0 to 7. Streams from the same device, or with the same network clock, belong on the same one: then they stay
+    /// together to the frame. The others should have one of their own. Otherwise one that is late holds up all of
+    /// them, and whoever has another clock has to begin anew now and then. See `Receiver`.
+    public var timeline: Int
 
-    public init(slot: Int, group: String, port: UInt16, expected: ExpectedStream) {
+    public init(slot: Int, group: String, port: UInt16, expected: ExpectedStream, timeline: Int = 0) {
         self.slot = slot
         self.group = group
         self.port = port
         self.expected = expected
+        self.timeline = timeline
     }
 
     /// One that a `StreamFinder` has found. `nil`: we cannot play that.
@@ -36,6 +41,8 @@ public struct WantedStream: Equatable, Sendable {
 public final class StreamReceiver: Sendable {
     private struct Content {
         var streams: [WantedStream]
+        /// By timeline. Those that are missing are as usual.
+        var timings: [Receiver.Timing] = []
         var reception: Reception?
         /// The one before, as long as it still runs.
         weak var previous: Reception?
@@ -65,6 +72,7 @@ public final class StreamReceiver: Sendable {
             guard content.reception == nil else { return }
             let new = create(content.streams)
             content.reception = new
+            new.set(content.timings)
             new.start(after: content.previous)
         }
     }
@@ -87,11 +95,19 @@ public final class StreamReceiver: Sendable {
         }
     }
 
+    /// By timeline: how long the streams on it wait for each other. That interrupts nobody.
+    public func set(_ timings: [Receiver.Timing]) {
+        content.withLock { content in
+            content.timings = timings
+            content.reception?.set(timings)
+        }
+    }
+
     /// By slot. Empty as long as it does not run. The peaks start again after that.
     public var status: [Int: ReceptionStatus] { reception?.status ?? [:] }
 
     /// How long it takes from the recording of a frame until the sink gets it, in nanoseconds: the longest
-    /// time of the last one to two seconds. It is the same for all streams, because they lie on one timeline.
+    /// time of the last one to two seconds, of all streams together.
     /// `nil`: nothing is playing.
     ///
     /// The time the fastest packets were underway is not in it. Without a network clock nobody can measure
@@ -114,15 +130,18 @@ public struct ReceptionStatus: Equatable, Sendable {
     public var outages: Int
     /// How long the last one took, in nanoseconds.
     public var lastOutage: Int64
+    /// The address that its packets come from. `nil`: none has come yet.
+    public var source: UInt32?
 
     public init(
         problem: NetworkProblem? = nil, stream: StreamStatus = StreamStatus(), peak: Float = 0,
-        outages: Int = 0, lastOutage: Int64 = 0
+        outages: Int = 0, lastOutage: Int64 = 0, source: UInt32? = nil
     ) {
         self.problem = problem
         self.stream = stream
         self.peak = peak
         self.outages = outages
         self.lastOutage = lastOutage
+        self.source = source
     }
 }

@@ -60,14 +60,15 @@ public final class Engine: Sendable {
     public let hasLostIncoming: Bool
 
     /// The real one. It opens no card and sends nothing until `start` is called, and until somebody has set
-    /// it up.
-    public convenience init(store: SetupStore = .usual) {
+    /// it up. The window needs the clocks and the cue too, so both come from outside.
+    public convenience init(store: SetupStore = .usual, clocks: SystemClocks, cue: SystemCue) {
         self.init(
             store,
             Worker.Parts(
-                card: TonewireCard(), openOutlet: { NetworkOutlet(interface: $0) },
-                openInlet: { NetworkInlet(interface: $0, into: $1) },
-                openSearch: { NetworkSearch(interface: $0) }))
+                card: TonewireCard(), openOutlet: { NetworkOutlet(interface: $0, clocks) },
+                openInlet: { NetworkInlet(interface: $0, into: $1, through: cue.tap($1)) },
+                openSearch: { NetworkSearch(interface: $0) }, clocks: clocks,
+                tap: { cue.tap($0, slot: $1) }))
     }
 
     init(_ store: SetupStore, _ parts: Worker.Parts) {
@@ -134,6 +135,14 @@ public final class Engine: Sendable {
     }
 
     public var setup: Setup? { shared.withLock(\.wish.setup) }
+
+    /// How long the sound will pause if somebody changes to this setup now. `nil`: it does not, or nobody
+    /// plays or records anything.
+    public func interruption(by new: Setup) -> Interruption? {
+        let (wish, report) = (shared.withLock(\.wish), report)
+        guard let old = wish.setup else { return nil }
+        return Interruption(Restart(from: old, to: new, wish.incoming), from: old, to: new, report)
+    }
 
     /// Stores it, and then uses it. With another name, the card goes away for half a second, and programs may
     /// have to choose it again. So tell the user before, and who is using it: `report.programs`.
@@ -237,7 +246,7 @@ public final class Engine: Sendable {
             self?.hasNews.store(true, ordering: .relaxed)
             self?.alarm.signal()
         }
-        var light: Light?
+        var (light, isCardLed) = (nil as Light?, false)
         while !isStopping.load(ordering: .relaxed) {
             let wish = shared.withLock { content in
                 content.began = HostClock.now
@@ -252,6 +261,11 @@ public final class Engine: Sendable {
                 content.outlet = worker.sending?.outlet
                 content.search = worker.listening?.search
                 content.inlet = worker.listening?.inlet
+            }
+            if report.isCardLed != isCardLed {
+                isCardLed = report.isCardLed
+                let what = isCardLed ? "follows another clock" : "has the clock of this computer"
+                Self.log.notice("The card \(what, privacy: .public)")
             }
             if report.light != light {
                 light = report.light

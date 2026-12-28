@@ -6,7 +6,6 @@ import TonewireEngine
 
 /// The one window.
 struct RootView: View {
-    static let width = 420.0
     @Bindable var model: AppModel
     /// Only pictures begin with the hidden parts open.
     var showsMore = false
@@ -16,17 +15,18 @@ struct RootView: View {
             switch model.page {
             case .setup(let isFirst):
                 SetupPage(model: model, isFirst: isFirst, showsMore: showsMore).id(isFirst)
-            case .loginQuestion: LoginPage(model: model)
+                    .frame(width: Look.pageWidth)
+            case .loginQuestion: LoginPage(model: model).frame(width: Look.pageWidth)
             case .status: StatusPage(model: model)
-            case .choice: ChoicePage(model: model, showsByHand: showsMore)
+            case .choice: ChoicePage(model: model, showsByHand: showsMore).frame(width: Look.pageWidth)
             }
         }
-        .frame(width: Self.width)
         .fixedSize(horizontal: false, vertical: true)
-        .alert(Words.changeTitle.text, isPresented: shows(.change)) {
-            Button(Words.changeButton.text) { model.beginChange() }
+        .background(Color(Look.window))
+        .alert(Words.changeTitle.text, isPresented: showsInterruption) {
+            Button(Words.changeButton.text) { model.apply() }
             Button(Words.cancel.text, role: .cancel) {}
-        } message: { Text(Words.changeText.text) }
+        } message: { Text(interruption.map(Self.text) ?? "") }
         .alert(removal.map { Words.removeTitle.with($0.name) } ?? "", isPresented: showsRemoval) {
             Button(Words.removeButton.text) { if let removal { model.remove(removal) } }
             Button(Words.cancel.text, role: .cancel) {}
@@ -34,6 +34,9 @@ struct RootView: View {
         .alert(Words.notSavedTitle.text, isPresented: shows(.notSaved)) {
             Button(Words.ok.text) {}
         } message: { Text(Words.notSavedText.text) }
+        .alert(Words.clockNotGivenTitle.text, isPresented: shows(.clockNotGiven)) {
+            Button(Words.ok.text) {}
+        } message: { Text(Words.clockNotGivenText.text) }
         .alert(Words.loginApproveTitle.text, isPresented: shows(.loginNeedsApproval)) {
             Button(Words.openSystemSettings.text) { model.openLoginSettings() }
             Button(Words.cancel.text, role: .cancel) {}
@@ -42,6 +45,21 @@ struct RootView: View {
             Button(Words.openSystemSettings.text) { model.openLoginSettings() }
             Button(Words.cancel.text, role: .cancel) {}
         } message: { Text(Words.loginFailedText.text) }
+    }
+
+    private var interruption: Interruption? {
+        if case .interrupts(let interruption) = model.notice { interruption } else { nil }
+    }
+
+    private var showsInterruption: Binding<Bool> {
+        Binding { interruption != nil } set: { if !$0, interruption != nil { model.notice = nil } }
+    }
+
+    static func text(_ interruption: Interruption) -> String {
+        switch interruption {
+        case .moment: Words.changeMoment.text
+        case .seconds(let seconds): Words.changeSeconds.with(seconds)
+        }
     }
 
     private var removal: IncomingStream? {

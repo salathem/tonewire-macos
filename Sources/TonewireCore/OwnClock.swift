@@ -48,7 +48,7 @@ public struct PTPClock: Hashable, Sendable {
     public let name: String
 
     /// The one that a `PTPListener` follows. `nil`: there are only 128 domains.
-    init?(identity: UInt64, domain: UInt8) {
+    package init?(identity: UInt64, domain: UInt8) {
         guard domain < 128 else { return nil }
         let bytes = stride(from: 56, through: 0, by: -8).map { UInt8(truncatingIfNeeded: identity >> UInt64($0)) }
         name = "ptp=IEEE1588-2008:\(hardwareText(bytes)):\(domain)"

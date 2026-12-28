@@ -18,6 +18,8 @@ public struct IncomingStream: Equatable, Sendable, Identifiable {
         public var source: UInt32
         /// It offers no other format.
         public var isOnlyFormat: Bool
+        /// The network clock it follows, as its device names it. `nil`: none.
+        public var clock: String?
         /// Which stream it is. So it is found again if everything else has changed. `nil`: its device does
         /// not say.
         public var identity: Announcement.Identity?
@@ -66,7 +68,8 @@ extension IncomingStream.Announced {
     init(_ entry: AnnouncementList.Entry) {
         self.init(
             payloadType: entry.stream.payloadType, source: entry.source,
-            isOnlyFormat: entry.stream.offeredFormats == 1, identity: entry.identity)
+            isOnlyFormat: entry.stream.offeredFormats == 1, clock: entry.stream.clock,
+            identity: entry.identity)
     }
 }
 
@@ -289,7 +292,7 @@ extension Incoming: Codable {
 extension IncomingStream: Codable {
     private enum Key: String, CodingKey {
         case slot, name, address, port, encoding, channels, firstInput, delay
-        case payloadType, source, isOnlyFormat, session, origin
+        case payloadType, source, isOnlyFormat, clock, session, origin
     }
 
     public init(from decoder: any Decoder) throws {
@@ -319,6 +322,7 @@ extension IncomingStream: Codable {
             announced = Announced(
                 payloadType: payloadType, source: try address(.source),
                 isOnlyFormat: try values.decode(Bool.self, forKey: .isOnlyFormat),
+                clock: try values.decodeIfPresent(String.self, forKey: .clock),
                 identity: try values.decodeIfPresent(UInt64.self, forKey: .session).map {
                     Announcement.Identity(session: $0, origin: origin)
                 })
@@ -341,6 +345,7 @@ extension IncomingStream: Codable {
         try values.encode(announced.payloadType, forKey: .payloadType)
         try values.encode(IPv4.text(announced.source), forKey: .source)
         try values.encode(announced.isOnlyFormat, forKey: .isOnlyFormat)
+        try values.encodeIfPresent(announced.clock, forKey: .clock)
         try values.encodeIfPresent(announced.identity?.session, forKey: .session)
         try values.encodeIfPresent(announced.identity?.origin, forKey: .origin)
     }

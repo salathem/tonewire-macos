@@ -28,9 +28,11 @@ public struct OutgoingBlock: ~Copyable {
     public static let frames = SendClock.frames
 
     /// When its first frame is recorded, on the `HostClock`. The packet goes out as soon as the last one is,
-    /// so a block is asked for one millisecond after this time, or a little later.
+    /// so a block is asked for one millisecond after this time, or a little later. If the computer was stuck,
+    /// that may be up to 100 ms later, and several are asked for shortly one after the other. So a source
+    /// should keep its sound for that long.
     ///
-    /// The next one usually follows without a gap. If the computer was stuck, some are left out.
+    /// The next one usually follows without a gap. If the computer was stuck for longer, some are left out.
     public let time: Int64
     /// 1 to 8, as many as the stream has.
     public let channels: Int

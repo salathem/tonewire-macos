@@ -29,16 +29,14 @@ struct ChoicePage: View {
             .frame(height: showsByHand ? 190 : 280)
             .background(.quaternary.opacity(0.4), in: .rect(cornerRadius: 8))
 
-            DisclosureGroup(isExpanded: $showsByHand) { byHand.padding(.top, 8) } label: {
-                Text(Words.byHand.text)
-            }
+            WideDisclosure(title: Words.byHand.text, isExpanded: $showsByHand) { byHand }
             if let refusal = model.refusal { WarningText(text: Explanation.reason(refusal)) }
             HStack {
                 Spacer()
                 Button(Words.done.text) { model.endChoice() }.keyboardShortcut(.defaultAction)
             }
         }
-        .padding(20)
+        .padding(Look.margin)
     }
 
     @ViewBuilder private var empty: some View {

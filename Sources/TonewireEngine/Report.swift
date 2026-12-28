@@ -38,17 +38,41 @@ public struct Report: Equatable, Sendable {
     public var hasCard = true
     /// It is older than the one that belongs to this app.
     public var isCardOutdated = false
+    /// The card runs as fast as the network or another device, not as this computer.
+    public var isCardLed = false
     /// Everything that somebody has chosen to hear, by its inputs.
     public var incoming: [IncomingReport] = []
     /// How late what goes out is because of this computer, in nanoseconds: from the moment a program plays it
     /// until the packet leaves. The way through the network and the device at the other end come on top.
     /// `nil`: nothing is running.
     public var outgoingDelay: Int64?
+    /// When this computer was too busy to send. `nil`: nobody has counted.
+    public var gaps: OutgoingGaps?
 
     public init(light: Light, setup: Setup? = nil) {
         self.light = light
         self.setup = setup
     }
+}
+
+/// What went wrong while sending, of all streams together.
+public struct OutgoingGaps: Equatable, Sendable {
+    /// How often it was more than 5 ms late.
+    public var stalls: Int
+    /// For how long at most, in nanoseconds.
+    public var longestStall: Int64
+    /// So many packets were too old and never went out.
+    public var leftOut: Int
+    /// The system had no room for so many. They never went out either.
+    public var refused: Int
+
+    public init(stalls: Int = 0, longestStall: Int64 = 0, leftOut: Int = 0, refused: Int = 0) {
+        (self.stalls, self.longestStall) = (stalls, longestStall)
+        (self.leftOut, self.refused) = (leftOut, refused)
+    }
+
+    /// Nobody has heard them, for whatever reason.
+    public var missing: Int { leftOut + refused }
 }
 
 /// The one thing that somebody has to look at.

@@ -14,6 +14,7 @@ final class Reception: Sendable {
     private struct Slot: Sendable {
         var socket: GroupSocket?
         var expected: ExpectedStream?
+        var timeline = 0
         /// Goes up whenever another stream comes into this slot.
         var number = 0
     }
@@ -35,11 +36,14 @@ final class Reception: Sendable {
         let hasOwnTime = Atomic(false)
         /// -1: there is none.
         let unannouncedPayloadType = Atomic(-1)
+        let drifts = Atomic(0)
         /// 0: nobody knows.
         let bytesPerFrame = Atomic(0)
         let outages = Atomic(0)
         let lastOutage = Atomic<Int64>(0)
         let peak = Atomic<UInt32>(0)
+        /// Where the last packet came from. 0: there was none.
+        let source = Atomic<UInt32>(0)
         /// When a packet last came to this group.
         let lastPacket = Atomic<Int64>(0)
         /// 0: the socket is fine. Otherwise the number of the system.
@@ -50,6 +54,7 @@ final class Reception: Sendable {
             show(StreamStatus(), outages: (0, 0))
             peak.store(0, ordering: .relaxed)
             lastPacket.store(0, ordering: .relaxed)
+            source.store(0, ordering: .relaxed)
             broken.store(0, ordering: .relaxed)
         }
 
@@ -59,6 +64,7 @@ final class Reception: Sendable {
             late.store(status.late, ordering: .relaxed)
             hasOwnTime.store(status.hasOwnTime, ordering: .relaxed)
             unannouncedPayloadType.store(status.unannouncedPayloadType.map { Int($0) } ?? -1, ordering: .relaxed)
+            drifts.store(status.drifts, ordering: .relaxed)
             bytesPerFrame.store(status.bytesPerFrame ?? 0, ordering: .relaxed)
             self.outages.store(outages.count, ordering: .relaxed)
             lastOutage.store(outages.last, ordering: .relaxed)
@@ -70,7 +76,7 @@ final class Reception: Sendable {
                 state: Reception.state(for: state.load(ordering: .relaxed)), lost: lost.load(ordering: .relaxed),
                 late: late.load(ordering: .relaxed), hasOwnTime: hasOwnTime.load(ordering: .relaxed),
                 unannouncedPayloadType: UInt8(exactly: unannouncedPayloadType.load(ordering: .relaxed)),
-                bytesPerFrame: bytesPerFrame > 0 ? bytesPerFrame : nil)
+                drifts: drifts.load(ordering: .relaxed), bytesPerFrame: bytesPerFrame > 0 ? bytesPerFrame : nil)
         }
     }
 
@@ -100,6 +106,12 @@ final class Reception: Sendable {
     private let version = Atomic(0)
     private let versionTaken = Atomic(0)
     private let displays = InlineArray<8, Display> { _ in Display() }
+    /// By timeline, see `Receiver.Timing`. Every value stands for itself.
+    private struct Timing: ~Copyable {
+        let patience = Atomic(Receiver.Timing().patience)
+        let closeness = Atomic(Receiver.Timing().closeness)
+    }
+    private let timings = InlineArray<8, Timing> { _ in Timing() }
     /// -1: nothing is going out.
     private let longestDelay = Atomic<Int64>(-1)
     private let isClosing = Atomic(false)
@@ -208,6 +220,11 @@ final class Reception: Sendable {
                 taken = new
                 versionTaken.store(new, ordering: .releasing)
             }
+            for i in timings.indices {
+                let patience = timings[i].patience.load(ordering: .relaxed)
+                let closeness = timings[i].closeness.load(ordering: .relaxed)
+                receiver.set(Receiver.Timing(patience: patience, closeness: closeness), of: i)
+            }
             wait(until: receiver.deadline(at: HostClock.now))
             var isEmpty = false
             var newest: Int64 = 0
@@ -235,8 +252,10 @@ final class Reception: Sendable {
             for slot in here.indices {
                 if here[slot].number != new[slot].number {
                     // Nothing in between: even if it looks the same, it is another stream.
-                    receiver.expect(nil, in: slot)
-                    receiver.expect(new[slot].expected, in: slot)
+                    receiver.expect(nil, in: slot, on: new[slot].timeline)
+                    // The other thread has cleared it too, but perhaps before the last packet of the old one.
+                    displays[slot].source.store(0, ordering: .relaxed)
+                    receiver.expect(new[slot].expected, in: slot, on: new[slot].timeline)
                 }
                 here[slot] = new[slot]
             }
@@ -266,6 +285,7 @@ final class Reception: Sendable {
             return HostClock.now
         case .packet(let length, let source, let arrival):
             displays[slot].lastPacket.store(arrival, ordering: .relaxed)
+            displays[slot].source.store(source, ordering: .relaxed)
             let bytes = UnsafeRawBufferPointer(rebasing: packet[..<length])
             receiver.take(bytes, from: source, in: slot, arrival: arrival)
             return arrival
@@ -388,7 +408,11 @@ final class Reception: Sendable {
             if let socket = line.socket { changes.old.append(socket) }
             line = Line(wanted: wanted)
             changes.isAny = true
-            slots.withLock { $0[slot] = Slot(expected: wanted?.expected, number: $0[slot].number + 1) }
+            slots.withLock { 
+                $0[slot] = Slot(
+                    expected: wanted?.expected, timeline: wanted?.timeline ?? $0[slot].timeline,
+                    number: $0[slot].number + 1)
+            }
             displays[slot].clear()
         }
         guard let wanted else { return }
@@ -443,6 +467,14 @@ final class Reception: Sendable {
         }
     }
 
+    /// By timeline.
+    func set(_ new: [Receiver.Timing]) {
+        for (i, timing) in new.enumerated() where i < timings.count {
+            timings[i].patience.store(timing.patience, ordering: .relaxed)
+            timings[i].closeness.store(timing.closeness, ordering: .relaxed)
+        }
+    }
+
     // MARK: - Reading it off
 
     /// By slot.
@@ -457,12 +489,13 @@ final class Reception: Sendable {
     }
 
     private func status(of slot: Int) -> ReceptionStatus {
-        let stream = displays[slot].status
+        let (stream, source) = (displays[slot].status, displays[slot].source.load(ordering: .relaxed))
         return ReceptionStatus(
             problem: problem(in: slot, stream.state), stream: stream,
             peak: Float(bitPattern: displays[slot].peak.exchange(0, ordering: .relaxed)),
             outages: displays[slot].outages.load(ordering: .relaxed),
-            lastOutage: displays[slot].lastOutage.load(ordering: .relaxed))
+            lastOutage: displays[slot].lastOutage.load(ordering: .relaxed),
+            source: source == 0 ? nil : source)
     }
 
     private func problem(in slot: Int, _ state: StreamState) -> NetworkProblem? {

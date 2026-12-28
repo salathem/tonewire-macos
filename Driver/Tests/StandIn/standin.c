@@ -43,6 +43,8 @@ typedef struct {
     /// Protects everything below, and the channels. Whoever holds it stops the sound of this device.
     pthread_mutex_t sound;
     bool hasThread, isInterrupted;
+    /// How fast the device runs, from the last two points that it has named.
+    double ticksPerFrame;
     Entry entries[BLOCKS];
 } Device;
 static Device gDevices[DEVICES];
@@ -278,7 +280,7 @@ static AudioTimeStamp stamp(SInt64 frame, UInt64 time) {
 /// exactly the size that is needed, so that a sanitizer sees every byte beside them.
 static void cycle(Device *device, SInt64 frame, UInt64 time) {
     const UInt32 K = device->channels, bytes = FRAMES * K * sizeof(Float32);
-    const UInt64 later = (UInt64)(2 * FRAMES * gTicksPerFrame);
+    const UInt64 later = (UInt64)(2 * FRAMES * device->ticksPerFrame);
     AudioServerPlugInIOCycleInfo info = {0};
     info.mInputTime = stamp(frame, time);
     info.mOutputTime = stamp(frame + 2 * FRAMES, time + later);
@@ -309,17 +311,24 @@ static void *run(void *which) {
         bool isRunning = false;
         for (int b = 0; b < BLOCKS; b++) isRunning |= device->entries[b].isRunning;
         if (!isRunning || !device->exists) break;
+        // Here frame and time agree. The driver says where that is, and so also how fast it runs. The real
+        // one looks as often, only that it does not believe every single point.
+        Float64 point;
+        UInt64 pointTime;
+        if (CALL(GetZeroTimeStamp, device->inDriver, 1, &point, &pointTime, &seed) != noErr) break;
+        if (device->isInterrupted) device->ticksPerFrame = gTicksPerFrame;
+        else if (point > anchor) device->ticksPerFrame = (double)(pointTime - anchorTime) / (point - anchor);
+        anchor = point, anchorTime = pointTime;
+        const double ticks = device->ticksPerFrame;
         if (device->isInterrupted) {
-            // Here frame and time agree. The driver says where that is. It goes on from now, without catching
-            // up.
+            // It goes on from now, without catching up.
             device->isInterrupted = false;
-            if (CALL(GetZeroTimeStamp, device->inDriver, 1, &anchor, &anchorTime, &seed) != noErr) break;
-            const double passed = (double)(mach_absolute_time() - anchorTime) / gTicksPerFrame;
+            const double passed = (double)(mach_absolute_time() - anchorTime) / ticks;
             frame = ((SInt64)(anchor + passed) / FRAMES + 1) * FRAMES;
         }
-        const UInt64 time = anchorTime + (UInt64)(((double)frame - anchor) * gTicksPerFrame);
+        const UInt64 time = (UInt64)((double)anchorTime + ((double)frame - anchor) * ticks);
         pthread_mutex_unlock(&device->sound);
-        mach_wait_until(time + (UInt64)(FRAMES * gTicksPerFrame));
+        mach_wait_until(time + (UInt64)(FRAMES * ticks));
         pthread_mutex_lock(&device->sound);
         if (!device->exists || device->isInterrupted) continue;
         cycle(device, frame, time);
@@ -377,7 +386,7 @@ static OSStatus askSystem(const AudioObjectPropertyAddress *a, UInt32 qualifierS
 
 /// The real one only passes on what a driver has invented itself if the driver has declared it.
 static bool isPassedOn(AudioObjectID object, AudioObjectPropertySelector what) {
-    if (what != 'tver' && what != 'tcfg' && what != 'tcli') return true;
+    if (what != 'tver' && what != 'tcfg' && what != 'tcli' && what != 'tclk') return true;
     AudioServerPlugInCustomPropertyInfo list[8];
     UInt32 size = 0;
     const AudioObjectPropertyAddress custom = ADDRESS(kAudioObjectPropertyCustomPropertyInfoList);

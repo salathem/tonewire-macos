@@ -216,9 +216,43 @@ import TonewireTestSupport
 
     @Test func doesNotMakeUpForEverything() {
         var clock = SendClock(time: 0, timestamp: 100)
-        #expect(clock.catchUp(to: 4_900_000) == 0 && clock.timestamp == 100)
+        #expect(clock.catchUp(to: 99_900_000) == 0 && clock.timestamp == 100)
         let skipped = clock.catchUp(to: 1_000_500_000)
         #expect(skipped == 1001 && clock.time == 1_001_000_000 && clock.timestamp == 100 + 1001 * 48)
+    }
+
+    /// The sender stands still, and then it makes up for all of it: the oldest first, nothing left out, a few
+    /// at once, and quickly.
+    @Test("Section 6: makes up for a stall in small groups", arguments: [3, 13, 27, 90, 98], [false, true])
+    func makesUpForAStall(milliseconds: Int, whileItWaits: Bool) {
+        var clock = SendClock(time: 0, timestamp: 100)
+        var now: Int64 = 0
+        var went: [(time: Int64, timestamp: UInt32)] = []
+        func send(stuckFor stall: Int64 = 0) {
+            now = max(now, clock.turn) + stall
+            #expect(clock.catchUp(to: now) == 0)
+            went.append((now, clock.timestamp))
+            // Eight streams with eight channels take about this long.
+            now += 80_000
+            clock.advance(following: nil, isFresh: false)
+        }
+        for _ in 0..<20 { send() }
+        #expect(went.enumerated().allSatisfy { $1.time == Int64($0) * FrameTime.millisecond })
+        let stall = Int64(milliseconds) * FrameTime.millisecond
+        went = []
+        if whileItWaits { send(stuckFor: stall) } else { now += stall }
+        let begin = went.first?.time ?? now
+        while Double(now) - clock.time > 80_000 || went.isEmpty { send() }
+        #expect(now - begin <= stall / 4 + FrameTime.millisecond, "\(now - begin)")
+        #expect(went.count >= milliseconds && went.enumerated().allSatisfy {
+            $1.timestamp == went[0].timestamp &+ UInt32($0 * 48)
+        })
+        // No more than four at once, however one looks at it.
+        for (one, fifth) in zip(went, went.dropFirst(4)) { #expect(fifth.time - one.time >= 700_000) }
+        // After that everything is on time again.
+        went = []
+        for _ in 0..<20 { send() }
+        #expect(zip(went, went.dropFirst()).allSatisfy { $1.time - $0.time == FrameTime.millisecond })
     }
 
     @Test("Architecture: the clocks allocate no memory")
@@ -228,7 +262,7 @@ import TonewireTestSupport
         var (updates, jumps, skipped) = (0, 0, 0)
         let allocations = AllocationCounter.count {
             for i in 0..<20_000 {
-                // It starts again in the middle, and once we are 30 ms too late.
+                // It starts again in the middle, and once we are 130 ms too late.
                 let end = UInt32(i * 48) &+ (i < 9000 ? 0 : 1_000_000_000)
                 let arrival = FrameTime.second + Int64(i) * FrameTime.millisecond
                 if estimator.take(end: end, arrival: arrival) { updates += 1 }
@@ -237,11 +271,12 @@ import TonewireTestSupport
                     jumps += 1
                 }
                 clock.advance(following: estimator.clock, isFresh: true)
-                if i == 15_000 { skipped = clock.catchUp(to: Int64(clock.time) + 30_000_000) }
+                _ = clock.turn
+                if i == 15_000 { skipped = clock.catchUp(to: Int64(clock.time) + 130_000_000) }
             }
         }
         #expect(allocations == 0)
         // Otherwise this test would prove nothing.
-        #expect(updates > 60 && jumps >= 2 && (30...31).contains(skipped), "\(updates) \(jumps) \(skipped)")
+        #expect(updates > 60 && jumps >= 2 && (130...131).contains(skipped), "\(updates) \(jumps) \(skipped)")
     }
 }

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 The Tonewire authors
 
+import Darwin
 import Synchronization
 import TonewireCore
 
@@ -37,6 +38,11 @@ final class OutgoingStream: Sendable {
     let announcement = Mutex<OwnAnnouncement?>(nil)
     /// How late a packet went out at most.
     let lateness = Atomic<Int64>(0)
+    // Since it began, see `SendingGaps`.
+    private let stalls = Atomic(0)
+    private let longestStall = Atomic<Int64>(0)
+    private let leftOut = Atomic(0)
+    private let refused = Atomic(0)
 
     // Only the real-time thread uses these.
     private nonisolated(unsafe) let packet: UnsafeMutableRawBufferPointer
@@ -61,8 +67,8 @@ final class OutgoingStream: Sendable {
         samples.initialize(repeating: 0, count: count)
         packet[0] = 0x80
         packet[1] = OwnAnnouncement.payloadType
-        // Another one for every beginning: the numbers of the packets start anew, and a listener should notice
-        // that (SPEC section 5).
+        // Another one for every beginning: the numbers of the packets start anew, and a listener should
+        // notice that (SPEC section 5).
         let number = Self.beginnings.wrappingAdd(1, ordering: .relaxed).newValue & 0xFF
         put(OwnAnnouncement.ssrcBase(for: stream.id) | number, at: 8)
     }
@@ -104,9 +110,23 @@ final class OutgoingStream: Sendable {
         return step == .ending || step == .done
     }
 
+    /// From any thread.
+    var gaps: SendingGaps {
+        SendingGaps(
+            stalls: stalls.load(ordering: .relaxed), longestStall: longestStall.load(ordering: .relaxed),
+            leftOut: leftOut.load(ordering: .relaxed), refused: refused.load(ordering: .relaxed))
+    }
+
     // MARK: - The real-time thread
 
     var isSilent: Bool { fade == 0 }
+
+    /// This computer was too busy for so long.
+    func noteStall(_ duration: Int64, isNew: Bool, leftOut packets: Int) {
+        if isNew { stalls.add(1, ordering: .relaxed) }
+        longestStall.max(duration, ordering: .relaxed)
+        leftOut.add(packets, ordering: .relaxed)
+    }
 
     /// Nothing goes out for a while. After that it begins from silence.
     func rest() { fade = 0 }
@@ -147,7 +167,14 @@ final class OutgoingStream: Sendable {
         packet[3] = UInt8(truncatingIfNeeded: sequenceNumber)
         sequenceNumber &+= 1
         put(timestamp, at: 4)
-        error.store(socket.transmit(UnsafeRawBufferPointer(packet)), ordering: .relaxed)
+        noteResult(socket.transmit(UnsafeRawBufferPointer(packet)))
+    }
+
+    /// If the system had no room for it, the packet is gone, but it has used its number. So whoever listens
+    /// notices that it is missing.
+    func noteResult(_ number: Int32) {
+        if number == ENOBUFS || number == EAGAIN { refused.add(1, ordering: .relaxed) }
+        error.store(number, ordering: .relaxed)
     }
 
     private func put(_ number: UInt32, at place: Int) {

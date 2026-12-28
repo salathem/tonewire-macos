@@ -11,6 +11,7 @@ import TonewireEngine
 ///
 ///     Tonewire --demo                        begins like the first time
 ///     Tonewire --demo --scene noCable        already set up, and something is missing
+///     Tonewire --demo --channels 32          already set up, and several streams come in
 ///     Tonewire --demo --pictures <folder>    draws every page into a file, and shows nothing on the screen
 ///     Tonewire --demo --clicks <folder>      clicks through every page by itself. Nobody sees it
 ///     Tonewire --demo --load                 says how much work the window is, with 2 and with 64 channels
@@ -34,7 +35,14 @@ enum Demo {
             hide(URL(filePath: folder, directoryHint: .isDirectory), arguments)
         }
         let scene = value("--scene").flatMap(PretendedScene.init)
-        let stage = Stage(scene ?? .green, isSetUp: scene != nil)
+        let channels = value("--channels").flatMap { Int($0) }
+        let stage = Stage(
+            scene ?? .green, isSetUp: scene != nil || channels != nil, channels: channels ?? 2,
+            incoming: channels == nil
+                ? [] : ["Monitor mix", "Choir", "Click", "Old recorder", "Large stage"],
+            listensWith: channels == nil ? nil : "one")
+        // For whoever clicks and wants to know why something opens or closes.
+        stage.model.tellsAboutDetails = { fputs("\(Mouse.now) \($0)\n", stderr) }
         Launch.run(AppDelegate(stage.model, only: nil, showsWindow: true))
     }
 
@@ -63,6 +71,8 @@ enum Demo {
         let card = PretendedCard()
         let network = PretendedNetwork()
         let login = Login()
+        let cue: PretendedCue
+        let desk = PretendedClockDesk()
         let pasteboard = NSPasteboard(name: NSPasteboard.Name("org.tonewire.demo.\(UUID().uuidString)"))
         /// What the app wanted to show outside of its window.
         let shown = Shown()
@@ -71,8 +81,9 @@ enum Demo {
         init(
             _ scene: PretendedScene, isSetUp: Bool = true, channels: Int = 2, isLost: Bool = false,
             interfaces: [WiredInterface] = interfaces, store: SetupStore? = nil, sends: Bool = true,
-            incoming: [String] = []
+            incoming: [String] = [], listensWith device: String? = nil
         ) {
+            cue = PretendedCue()
             let store =
                 store
                 ?? SetupStore(
@@ -82,7 +93,7 @@ enum Demo {
                 try? Data("?".utf8).write(to: store.folder.appending(path: "setup.json"))
             }
             scene.begin(card, network)
-            let engine = Engine(store: store, card: card, network: network)
+            let engine = Engine(store: store, card: card, network: network, clocks: desk)
             if isSetUp {
                 try? engine.change(to: Setup(
                     id: 7, name: "Stage", channels: channels, interface: "en7", interfaceTitle: "Ethernet",
@@ -91,9 +102,11 @@ enum Demo {
             }
             let memory = Memory()
             memory.hasAskedAboutLogin = isSetUp
+            memory.cueDevice = device
             // Neither the clipboard of the user nor his screen changes.
             model = AppModel(
-                engine, login: login, memory: memory, findInterfaces: { interfaces }, pasteboard: pasteboard,
+                engine, login: login, memory: memory, cue: cue, desk: desk, findInterfaces: { interfaces },
+                pasteboard: pasteboard,
                 show: { [shown] in shown.urls.append($0) })
             player = Player(card, isSilent: scene != .green)
         }
@@ -104,6 +117,11 @@ enum Demo {
     private final class Memory: AppMemory {
         var hasAskedAboutLogin = false
         var registeredVersion: String?
+        var hasEverPlayed = false
+        var cueDevice, cueDeviceName: String?
+        var cueVolume: Double?
+        var clockDevice, clockDeviceName: String?
+        var clockNetworks: Set<String> = []
     }
 
     final class Login: LoginItem {

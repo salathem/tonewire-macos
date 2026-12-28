@@ -4,15 +4,19 @@
 /// Puts up to eight streams together: takes their packets as they come, and gives blocks of 48 frames in
 /// which everything belongs to the same moment.
 ///
-/// **One timeline.** All streams lie on it by their timestamps. The same timestamp means the same moment, no
-/// matter when a packet arrives and where it begins. If the timestamps of a stream do not fit its arrival,
-/// compared with the others (more than 10 ms off), it gets a fixed offset of its own.
+/// **Timelines.** Streams that belong together lie on the same timeline by their timestamps. The same timestamp
+/// means the same moment, no matter when a packet arrives and where it begins. If the timestamps of a stream do
+/// not fit its arrival, compared with the others, it gets a fixed offset of its own. How far they may be apart
+/// is in `Timing`. Every timeline has blocks of its own, and never waits for another one. So streams with
+/// different clocks belong on different ones: on the same one they would drift apart. Whoever says nothing gets
+/// the same one for all.
 ///
-/// **When a block goes out.** As soon as all streams are there that are running. If one is missing, the block
-/// waits until 2 ms after the moment at which its packet would have been punctual. If even the first packet
-/// for this block came late, it waits longer by that much. So a stream that is always 1.5 ms behind, or has
-/// longer packets, does not count as late. Nobody waits for one that has been quiet for 20 ms. If all are
-/// quiet, nothing goes out at all, and whoever takes the blocks must fade out.
+/// **When a block goes out.** As soon as all streams of its timeline are there that are running. If one is
+/// missing, the block waits for some time after the moment at which its packet would have been punctual, see
+/// `Timing.patience`. If even the first packet for this block came late, it waits longer by that much. So a
+/// stream that is always 1.5 ms behind, or has longer packets, does not count as late. Nobody waits for one that
+/// has been quiet for longer than that, and for at least 20 ms. If all are quiet, nothing goes out at all, and
+/// whoever takes the blocks must fade out.
 ///
 /// **If something is missing,** the sound before it goes on backwards and fades out within 1 ms. When
 /// something comes again, it fades in within 5 ms. The other streams do not notice.
@@ -28,6 +32,34 @@ public final class Receiver {
         public let time: Int64
         /// One bit for every slot that has sound in it. All others are silent.
         public let audible: UInt8
+        /// Which timeline it belongs to.
+        public let timeline: Int
+        /// One bit for every slot that lies on it. The others are not silent, but in other blocks.
+        public let members: UInt8
+
+        public init(time: Int64, audible: UInt8, timeline: Int = 0, members: UInt8 = .max) {
+            self.time = time
+            self.audible = audible
+            self.timeline = timeline
+            self.members = members
+        }
+    }
+
+    /// How the streams of one timeline wait for each other.
+    public struct Timing: Equatable, Sendable {
+        /// Longer than this a stream cannot be ahead of the others, see `ReceivedStream`.
+        public static let longestPatience = 250 * FrameTime.millisecond
+
+        /// So long a block waits for what is missing. Whoever plays the blocks must have so much in reserve.
+        public let patience: Int64
+        /// Streams that arrive no further apart lie on each other by their timestamps. The others lie as they
+        /// arrive.
+        public let closeness: Int64
+
+        public init(patience: Int64 = 2 * FrameTime.millisecond, closeness: Int64 = 10 * FrameTime.millisecond) {
+            self.patience = min(max(0, patience), Self.longestPatience)
+            self.closeness = max(0, closeness)
+        }
     }
 
     public static let slots = 8
@@ -36,13 +68,10 @@ public final class Receiver {
     /// Per block.
     public static let blockFrames = ReceivedStream.blockFrames
 
-    /// A block waits this long for what is missing.
-    private static let patience = 2 * FrameTime.millisecond
     /// After this long another talker may take the place of one that is gone.
     private static let replacedAfter = 100 * FrameTime.millisecond
     /// How far a timestamp may be from what its arrival lets us expect.
     private static let tolerance = 100 * FrameTime.millisecond
-    private static let ownTimeFrom = 10 * FrameTime.millisecond
     /// This close to its old time it is punctual again.
     private static let punctualAgain = 5 * FrameTime.millisecond
     /// If everything from it comes too late, we take it for a jam for this long. After that we believe
@@ -56,27 +85,37 @@ public final class Receiver {
     /// The last block, slot by slot and channel by channel.
     private let sound: UnsafeMutablePointer<Float>
 
-    // MARK: The timeline
+    // MARK: The timelines
 
-    /// When frame 0 was recorded. `nil`: no stream has played yet.
-    private var origin: Int64?
-    private var adjusted: Int64 = 0
-    /// Fractions of a nanosecond by which the origin still has to move.
-    private var remainder = 0.0
-    /// The next frame that goes out. Without an offset the timestamp is the number of the frame,
-    /// modulo 2³².
-    private var position: Int64 = 0
-    /// Up to here something is already there, no matter from whom.
-    private var furthest: Int64 = 0
-    /// For every block up to there: how much later than the most punctual ones the first packet came
-    /// that reached it.
-    private let lateness: UnsafeMutablePointer<Int64>
+    /// All of this is about the slots that lie on it.
+    private struct Timeline {
+        var timing = Timing()
+        /// When frame 0 was recorded. `nil`: no stream has played yet.
+        var origin: Int64?
+        var adjusted: Int64 = 0
+        /// Fractions of a nanosecond by which the origin still has to move.
+        var remainder = 0.0
+        /// The next frame that goes out. Without an offset the timestamp is the number of the frame,
+        /// modulo 2³².
+        var position: Int64 = 0
+        /// Up to here something is already there, no matter from whom.
+        var furthest: Int64 = 0
+        /// For every block up to there: how much later than the most punctual ones the first packet came
+        /// that reached it.
+        let lateness: UnsafeMutablePointer<Int64>
+    }
+
+    private let timelines: UnsafeMutablePointer<Timeline>
     /// More blocks than a stream can be ahead.
     private static let latenessCount: Int64 = 512
 
     public init() {
-        lateness = .allocate(capacity: Int(Self.latenessCount))
-        lateness.initialize(repeating: 0, count: Int(Self.latenessCount))
+        timelines = .allocate(capacity: Self.slots)
+        for i in 0..<Self.slots {
+            let lateness = UnsafeMutablePointer<Int64>.allocate(capacity: Int(Self.latenessCount))
+            lateness.initialize(repeating: 0, count: Int(Self.latenessCount))
+            (timelines + i).initialize(to: Timeline(lateness: lateness))
+        }
         streams = .allocate(capacity: Self.slots)
         for slot in 0..<Self.slots { (streams + slot).initialize(to: ReceivedStream()) }
         let size = Self.slots * Self.channelLimit * Self.blockFrames
@@ -89,13 +128,25 @@ public final class Receiver {
         streams.deinitialize(count: Self.slots)
         streams.deallocate()
         sound.deallocate()
-        lateness.deallocate()
+        for i in 0..<Self.slots { timelines[i].lateness.deallocate() }
+        timelines.deinitialize(count: Self.slots)
+        timelines.deallocate()
     }
 
-    /// From now on this stream belongs in this slot. `nil`: none. What still plays there fades out.
-    /// If there is no such slot, nothing happens.
-    public func expect(_ expected: ExpectedStream?, in slot: Int) {
-        stream(slot)?.pointee.startOver(expecting: expected)
+    /// From now on this stream belongs in this slot, and on this timeline, 0 to 7. `nil`: none. What still plays
+    /// there fades out, but not if the timeline is another one: then whoever plays the blocks must do that. If
+    /// there is no such slot, nothing happens.
+    public func expect(_ expected: ExpectedStream?, in slot: Int, on timeline: Int = 0) {
+        guard let s = stream(slot), (0..<Self.slots).contains(timeline) else { return }
+        s.pointee.startOver(expecting: expected)
+        guard timeline != s.pointee.timeline else { return }
+        s.pointee.move(to: timeline, at: timelines[timeline].position)
+    }
+
+    /// From the next block on. If there is no such timeline, nothing happens.
+    public func set(_ timing: Timing, of timeline: Int) {
+        guard (0..<Self.slots).contains(timeline) else { return }
+        timelines[timeline].timing = timing
     }
 
     /// `nil`: there is no such slot. Behind the last one lies memory that belongs to others.
@@ -137,14 +188,16 @@ public final class Receiver {
                 s.pointee.missingSince = s.pointee.lastArrival
             }
         }
+        let line = timelines + s.pointee.timeline
         var isJam = false
-        if let origin, let since = s.pointee.missingSince, let frames = s.pointee.framesAsBefore(packet) {
-            let frame = place(packet.timestamp, s.pointee.offset)
+        if let origin = line.pointee.origin, let since = s.pointee.missingSince, let frames = s.pointee.framesAsBefore(packet) {
+            let frame = place(packet.timestamp, s.pointee.offset, line)
             let here = arrival - FrameTime.duration(ofFrames: frame + Int64(frames))
             if abs(here - origin) <= Self.punctualAgain {
                 // It was only stuck in a jam and is as punctual as before: it goes on at once.
                 s.pointee.begin(
-                    at: frame, packet, frames: frames, punctual: here, position: position, format: nil, arrival)
+                    at: frame, packet, frames: frames, punctual: here, position: line.pointee.position,
+                    format: nil, arrival)
                 s.pointee.probe = nil
                 return play(s, packet, raw, arrival)
             }
@@ -196,58 +249,72 @@ public final class Receiver {
     private func begin(
         _ s: UnsafeMutablePointer<ReceivedStream>, _ probe: StreamProbe, _ packet: RTPPacket, _ arrival: Int64
     ) {
-        func isOtherAccepted(_ slot: Int) -> Bool { streams + slot != s && streams[slot].isAccepted }
+        let line = timelines + s.pointee.timeline
+        func isOtherAccepted(_ slot: Int) -> Bool {
+            streams + slot != s && streams[slot].isAccepted && streams[slot].timeline == s.pointee.timeline
+        }
         let isAlone = !(0..<Self.slots).contains {
             isOtherAccepted($0) && arrival - streams[$0].lastArrival < FrameTime.second
         }
         s.pointee.offset = 0
-        if let origin, !isAlone {
+        if let origin = line.pointee.origin, !isAlone {
             /// So much later than expected its most punctual packets would come with this offset.
             func off(_ offset: UInt32) -> Int64 {
-                let first = place(packet.timestamp, offset) - probe.distance
+                let first = place(packet.timestamp, offset, line) - probe.distance
                 return probe.start - FrameTime.duration(ofFrames: first) - origin
             }
-            if abs(off(0)) > Self.ownTimeFrom {
+            let closeness = line.pointee.timing.closeness
+            if abs(off(0)) > closeness {
                 // Maybe it fits another one that already has its own time too.
                 var shared: UInt32?
                 for slot in 0..<Self.slots where isOtherAccepted(slot) {
-                    if abs(off(streams[slot].offset)) <= Self.ownTimeFrom { shared = streams[slot].offset }
+                    if abs(off(streams[slot].offset)) <= closeness { shared = streams[slot].offset }
                 }
-                s.pointee.offset = shared ?? ownOffset(packet.timestamp, off: off(0))
+                s.pointee.offset = shared ?? ownOffset(packet.timestamp, off: off(0), line)
             }
         } else {
             // It is alone: the timeline begins anew with it. The others must find their place after that.
             for slot in 0..<Self.slots where isOtherAccepted(slot) { streams[slot].startOver() }
             // Far above zero, so that the frame before it has a valid number too.
             let frame = 1 << 33 | Int64(packet.timestamp)
-            origin = probe.start - FrameTime.duration(ofFrames: frame - probe.distance)
-            adjusted = arrival
-            jump(to: frame)
+            line.pointee.origin = probe.start - FrameTime.duration(ofFrames: frame - probe.distance)
+            line.pointee.adjusted = arrival
+            jump(to: frame, on: s.pointee.timeline)
         }
-        let frame = place(packet.timestamp, s.pointee.offset)
+        let frame = place(packet.timestamp, s.pointee.offset, line)
         s.pointee.begin(
             at: frame, packet, frames: probe.frames,
-            punctual: probe.start - FrameTime.duration(ofFrames: frame - probe.distance), position: position,
-            format: probe.format, arrival)
+            punctual: probe.start - FrameTime.duration(ofFrames: frame - probe.distance),
+            position: line.pointee.position, format: probe.format, arrival)
     }
 
     /// Its packets should begin where a block begins. Otherwise every block would wait for the next one.
-    private func ownOffset(_ timestamp: UInt32, off: Int64) -> UInt32 {
+    private func ownOffset(
+        _ timestamp: UInt32, off: Int64, _ line: UnsafeMutablePointer<Timeline>
+    ) -> UInt32 {
         let length = Int64(Self.blockFrames)
         let frames = FrameTime.frames(in: off)
-        let beyond = (place(timestamp, 0) + frames - position) % length
+        let beyond = (place(timestamp, 0, line) + frames - line.pointee.position) % length
         let rest = beyond < 0 ? beyond + length : beyond
         return UInt32(truncatingIfNeeded: frames - (rest > length / 2 ? rest - length : rest))
     }
 
     /// The frame on the timeline that belongs to this timestamp: the closest one to the position.
-    private func place(_ timestamp: UInt32, _ offset: UInt32) -> Int64 {
+    private func place(
+        _ timestamp: UInt32, _ offset: UInt32, _ line: UnsafeMutablePointer<Timeline>
+    ) -> Int64 {
+        let position = line.pointee.position
         let distance = timestamp &+ offset &- UInt32(truncatingIfNeeded: position)
         return position + Int64(Int32(bitPattern: distance))
     }
 
-    private func isAnyRunning(at now: Int64) -> Bool {
-        (0..<Self.slots).contains { streams[$0].isRunning(at: now) }
+    private func isRunning(_ slot: Int, on timeline: Int, at now: Int64) -> Bool {
+        streams[slot].timeline == timeline
+            && streams[slot].isRunning(at: now, patience: timelines[timeline].timing.patience)
+    }
+
+    private func isAnyRunning(on timeline: Int, at now: Int64) -> Bool {
+        (0..<Self.slots).contains { isRunning($0, on: timeline, at: now) }
     }
 
     private func play(
@@ -261,44 +328,60 @@ public final class Receiver {
             s.pointee.refusal = .unreadable
             return
         }
-        let frame = place(packet.timestamp, s.pointee.offset)
+        let timeline = s.pointee.timeline
+        let line = timelines + timeline
+        let frame = place(packet.timestamp, s.pointee.offset, line)
         // If all were quiet until just now, nobody makes up for the pause. A short one is filled by the
         // stream itself.
-        if !isAnyRunning(at: arrival), frame - position >= Int64(2 * Self.blockFrames) { jump(to: frame) }
-        s.pointee.take(packet, raw, at: frame, position: position, arrival)
-        remember(s.pointee.lateness, until: s.pointee.end)
-        adjust(at: arrival)
-        if let origin, let punctual = s.pointee.punctual.value, abs(punctual - origin) > Self.driftLimit {
+        if !isAnyRunning(on: timeline, at: arrival),
+           frame - line.pointee.position >= Int64(2 * Self.blockFrames) { jump(to: frame, on: timeline) }
+        s.pointee.take(packet, raw, at: frame, position: line.pointee.position, arrival)
+        remember(s.pointee.lateness, until: s.pointee.end, line)
+        adjust(timeline, at: arrival)
+        if let origin = line.pointee.origin, let punctual = s.pointee.punctual.value {
+            let before = s.pointee.distance
+            s.pointee.distance = abs(punctual - origin)
+            guard s.pointee.distance > Self.driftLimit else { return }
+            // Slowly, and there are others: then it has another clock. If its way has become another one, it is that
+            // far away all at once.
+            let hasOthers = (0..<Self.slots).contains {
+                streams + $0 != s && isRunning($0, on: timeline, at: arrival)
+            }
+            if hasOthers, before > Self.driftLimit / 2 { s.pointee.drifts += 1 }
             s.pointee.startOver()
             // When this shows, everything has already been too late for two seconds.
             if punctual > origin { s.pointee.missingSince = arrival - 2 * FrameTime.second }
         }
     }
 
-    private func remember(_ late: Int64, until end: Int64) {
+    private func remember(_ late: Int64, until end: Int64, _ line: UnsafeMutablePointer<Timeline>) {
+        let (position, furthest) = (line.pointee.position, line.pointee.furthest)
         guard end > furthest else { return }
         let length = Int64(Self.blockFrames)
         // From the first block that nobody has reached yet to the one that is full now.
         let from = max(0, (furthest - position) / length)
         let to = min((end - position) / length, from + Self.latenessCount)
-        for block in from..<max(from, to) { lateness[latenessPlace(position / length + block)] = late }
-        furthest = end
+        for block in from..<max(from, to) {
+            line.pointee.lateness[Self.latenessPlace(position / length + block)] = late
+        }
+        line.pointee.furthest = end
     }
 
-    private func latenessPlace(_ block: Int64) -> Int { Int(block & (Self.latenessCount - 1)) }
+    private static func latenessPlace(_ block: Int64) -> Int { Int(block & (latenessCount - 1)) }
 
-    private func jump(to frame: Int64) {
-        position = frame
-        furthest = frame
-        for slot in 0..<Self.slots { streams[slot].goSilent(at: frame) }
+    private func jump(to frame: Int64, on timeline: Int) {
+        (timelines[timeline].position, timelines[timeline].furthest) = (frame, frame)
+        for slot in 0..<Self.slots where streams[slot].timeline == timeline {
+            streams[slot].goSilent(at: frame)
+        }
     }
 
     /// Moves the timeline after the most punctual packets.
-    private func adjust(at time: Int64) {
+    private func adjust(_ timeline: Int, at time: Int64) {
         // Whoever has its own time only has a say if nobody else is there.
         var target = Int64.max
         var ownTarget = Int64.max
-        for slot in 0..<Self.slots where streams[slot].isRunning(at: time) {
+        for slot in 0..<Self.slots where isRunning(slot, on: timeline, at: time) {
             guard let punctual = streams[slot].punctual.value else { continue }
             if streams[slot].offset == 0 {
                 target = min(target, punctual)
@@ -306,36 +389,50 @@ public final class Receiver {
                 ownTarget = min(ownTarget, punctual)
             }
         }
+        let line = timelines + timeline
         if target == .max { target = ownTarget }
-        guard target != .max, let origin, time > adjusted else { return }
-        let elapsed = Double(time - adjusted)
+        guard target != .max, let origin = line.pointee.origin, time > line.pointee.adjusted else { return }
+        let elapsed = Double(time - line.pointee.adjusted)
         let limit = elapsed * Self.speedLimit
-        adjusted = time
+        line.pointee.adjusted = time
         // Made up for in half a second.
-        let step = min(max(Double(target - origin) * min(1, elapsed / 0.5e9), -limit), limit) + remainder
-        self.origin = origin + Int64(step.rounded(.down))
-        remainder = step - step.rounded(.down)
+        let step = min(max(Double(target - origin) * min(1, elapsed / 0.5e9), -limit), limit)
+            + line.pointee.remainder
+        line.pointee.origin = origin + Int64(step.rounded(.down))
+        line.pointee.remainder = step - step.rounded(.down)
     }
 
     // MARK: - A block
 
-    /// The next block, if it may already go out. Ask again right after that.
+    /// The next block of any timeline, if it may already go out. Ask again right after that.
     ///
     /// Everything that arrived until `now` must have been taken before.
     public func nextBlock(at now: Int64) -> Block? {
-        guard let origin, let deadline = deadline(at: now), deadline <= now else { return nil }
-        var audible: UInt8 = 0
-        for slot in 0..<Self.slots {
+        for timeline in 0..<Self.slots {
+            guard let deadline = deadline(of: timeline, at: now), deadline <= now else { continue }
+            return write(timeline)
+        }
+        return nil
+    }
+
+    private func write(_ timeline: Int) -> Block? {
+        let line = timelines + timeline
+        guard let origin = line.pointee.origin else { return nil }
+        let position = line.pointee.position
+        var (audible, members) = (UInt8(0), UInt8(0))
+        for slot in 0..<Self.slots where streams[slot].timeline == timeline {
+            members |= 1 << UInt8(slot)
             let target = sound + slot * Self.channelLimit * Self.blockFrames
             if streams[slot].writeBlock(from: position, to: target) { audible |= 1 << UInt8(slot) }
         }
-        let time = origin + FrameTime.duration(ofFrames: position)
-        position += Int64(Self.blockFrames)
-        return Block(time: time, audible: audible)
+        line.pointee.position += Int64(Self.blockFrames)
+        return Block(
+            time: origin + FrameTime.duration(ofFrames: position), audible: audible, timeline: timeline,
+            members: members)
     }
 
-    /// 48 frames of one channel from the last block. Only if something is audible in this slot, and
-    /// only until the next block.
+    /// 48 frames of one channel from the last block with this slot. Only if something is audible in it, and
+    /// only until the next one.
     public func sound(in slot: Int, channel: Int) -> UnsafePointer<Float> {
         precondition((0..<Self.slots).contains(slot) && (0..<Self.channelLimit).contains(channel))
         return UnsafePointer(sound + (slot * Self.channelLimit + channel) * Self.blockFrames)
@@ -347,18 +444,30 @@ public final class Receiver {
     /// When the next block goes out at the latest. `.min`: at once. `nil`: not before something
     /// comes again.
     public func deadline(at now: Int64) -> Int64? {
-        guard isAnyRunning(at: now) else { return nil }
+        var earliest: Int64?
+        for timeline in 0..<Self.slots {
+            guard let next = deadline(of: timeline, at: now) else { continue }
+            earliest = min(next, earliest ?? .max)
+        }
+        return earliest
+    }
+
+    private func deadline(of timeline: Int, at now: Int64) -> Int64? {
+        let line = timelines + timeline
+        guard line.pointee.origin != nil, isAnyRunning(on: timeline, at: now) else { return nil }
+        let position = line.pointee.position
         let end = position + Int64(Self.blockFrames)
         var isComplete = true
         var last = Int64.min
-        for slot in 0..<Self.slots where streams[slot].isRunning(at: now) {
+        for slot in 0..<Self.slots where isRunning(slot, on: timeline, at: now) {
             guard !streams[slot].has(position, count: Self.blockFrames) else { continue }
             isComplete = false
             last = max(last, streams[slot].expectedArrival(of: end))
         }
         if isComplete { return .min }
-        guard furthest >= end else { return nil }
-        return last + lateness[latenessPlace(position / Int64(Self.blockFrames))] + Self.patience
+        guard line.pointee.furthest >= end else { return nil }
+        let lateness = line.pointee.lateness[Self.latenessPlace(position / Int64(Self.blockFrames))]
+        return last + lateness + line.pointee.timing.patience
     }
 
     // MARK: - Reading it off
@@ -372,10 +481,10 @@ public final class Receiver {
     /// Who plays in this slot. `nil`: nobody, or it is still being checked.
     public func talker(in slot: Int) -> (ssrc: UInt32, payloadType: UInt8)? { stream(slot)?.pointee.talker }
 
-    /// Are the timestamps of these two from the same clock?
+    /// Do these two lie on each other by their timestamps?
     public func fitTogether(_ a: Int, _ b: Int) -> Bool {
         guard let a = stream(a), let b = stream(b) else { return false }
-        return a.pointee.offset == b.pointee.offset
+        return a.pointee.timeline == b.pointee.timeline && a.pointee.offset == b.pointee.offset
     }
 
     /// How often it was away for a second or longer and came back, and for how many nanoseconds the

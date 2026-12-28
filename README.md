@@ -2,11 +2,11 @@
 
 A sound card for the Mac that sends its sound over the network cable, and brings the sound of other devices back from there. Set it up once, choose the card in your programs, and it runs by itself.
 
-**Early version.** It sends and receives with 2 to 64 channels at 48 kHz. Sending with 2 and 8 channels has run on one Mac, to a PC with Tonewire for Windows ([what was measured](https://github.com/salathem/tonewire/blob/main/IMPLEMENTATIONS.md)). Receiving, more than 8 channels and a real console: so far only in tests. There is no download yet: build it yourself, or wait.
+**Early version.** It sends and receives with 2 to 64 channels at 48 kHz. 8 channels in both directions at once have run between one Mac and one PC with [Tonewire for Windows](https://github.com/salathem/tonewire-windows) ([what was measured](https://github.com/salathem/tonewire/blob/main/IMPLEMENTATIONS.md)). More than 8 channels, a real console, several talkers at once and everything about clocks: so far only in tests. There is no download yet: build it yourself, or wait.
 
 | Folder | What it is |
 |---|---|
-| `App` | The app: one page to set it up, and one light that says whether the sound goes out |
+| `App` | The app: one small window with a meter for every channel in both directions, and an icon in the menu bar |
 | `Driver` | The sound card, an AudioServerPlugIn in C, 1 to 64 channels at 48 kHz |
 | `Sources/TonewireEngine` | Brings the sound of the card into the network and the streams of others to the card, and tries again for ever if something is missing |
 | `Sources/TonewireCore`, `TonewireNet`, `TonewireAudio` | The library below. It works without the app and the driver |
@@ -19,6 +19,10 @@ Driver/test.sh          # the driver alone
 ```
 
 **While it runs,** macOS shows the dot for the microphone, because it calls every sound from a sound card that. And it listens on the ports 319 and 320 for the clock of the network. Other programs that need these ports for this Mac alone, perhaps AirPlay, may not get their messages. Nobody has tried that.
+
+**Clocks.** Our card and all streams follow the clock of the network if there is one, otherwise a sound card that you choose, otherwise the Mac. If nobody else gives a clock, the app can do it. That is off until you turn it on, and it counts only for the network where you did.
+
+**Listening to one channel.** Every channel has headphones: press them to hear it, on a device that you choose, not on the Tonewire card. A limiter keeps that below full level. It does not protect your ears if the volume of the device is high.
 
 ## The library
 
@@ -79,6 +83,8 @@ Real-time threads run the receiving part and `SendClock`. So these take no locks
 | `StreamSender` | Sends up to eight streams on one network interface, announces them, and says how each of them is doing |
 | `BlockSource` | What gives the sound for a stream, one millisecond after the other. `CardToNetwork` has them, or you write your own |
 | `NetworkClock` | Follows the clock that a network shares, for a `StreamSender`. It only listens |
+| `NetworkClockLeader` | Is the clock of a network that has none. Only if the user turns it on, and only in that network |
+| `NetworkMark` | How it recognises a network again |
 | `NetworkProblem` | What stands in the way on this computer, as a value with the number of the system |
 | `NetworkPlace` | An interface and our address there |
 | `ClockBoard` | How a real-time thread reads the network clock without waiting |
@@ -86,7 +92,7 @@ Real-time threads run the receiving part and `SendClock`. So these take no locks
 | `Reception` | The two threads behind `StreamReceiver` |
 | `GroupSocket` | A socket that hears one group, shares its port and takes nothing away from other programs |
 | `Transmission`, `OutgoingStream` | The two threads behind `StreamSender`, and one stream on its way |
-| `SendSocket` | The only file from which anything goes out into the network |
+| `SendSocket` | The only file from which sound and announcements go out into the network. A clock goes out only from `NetworkClockLeader` |
 | `SendPlace` | The interface as a sender sees it, with its hardware address, and whether it is Wi-Fi |
 | `DelayMeter`, `Threads` | The delay that is shown, and threads with real-time priority |
 
@@ -113,7 +119,8 @@ if let stream { sender.begin(stream, from: source) }
 
 - **Tell the user which class it is** (section 1). `SendingStatus.pace` says it. With a `NetworkClock`, every stream is class S as long as there is one: the timestamps are those of the network clock (`mediaclk:direct=0`), and the announcement names it after two seconds. Without one, it is class F and follows the clock of this computer. AES67 devices may reject that, or drift against it.
 - It changes from one to the other by itself. If the timestamps have to jump, it fades out before and in after. If the clock stops, it goes on at the last speed, and the announcement names the clock for ten more seconds, because it is often back at once.
-- **Nothing in here ever sends a network clock, or asks one anything.** So it cannot become the leader by surprise (section 7).
+- **A `StreamSender` and a `NetworkClock` never send a clock, or ask one anything.** Only a `NetworkClockLeader` does, and you have to make one. It is off until `turnOn()`, listens for at least twelve seconds first, is silent as long as there is any other clock, and never leads over Wi-Fi (section 7).
+- After the computer was stuck for up to 100 ms, it sends everything that is missing, the oldest first and not all at once. After a longer time it leaves that out. The status says how often, how long, and how many packets.
 - **`reserved` has no default, so you must think about it.** Two talkers on one group destroy each other's sound. Listening first finds a device that is switched on, but not one that is switched on later. So nothing ever goes to the reserved groups, and that is checked again before every single packet.
 - It listens for twelve seconds before the first packet. If somebody else sends or announces there, it does not begin, and says who it is. Every thirty seconds it listens again, and as soon as nobody is there any more, it begins. If it cannot listen, it does not begin either.
 - If the cable was out and our own address is still the same, it goes on at once. With another address it listens first, because that is another network.
@@ -131,6 +138,8 @@ if let stream { sender.begin(stream, from: source) }
 |---|---|
 | `NetworkToCard` | Takes the sound of a `StreamReceiver` and gives it to a card, in blocks of any size |
 | `CardToNetwork` | Takes the sound of a card and gives every stream of a `StreamSender` its source |
+| `CuePlayer` | Plays one channel, sent or received, on another device as long as somebody wants to hear it |
+| `AudioDeviceClock` | Reads how fast another sound card runs, without playing or recording anything |
 | `BufferStatus` | The delay and the dropouts, and the names of the 64 channels between network and card |
 | `ClockBridge` | The core of both: a ring, a filter, and a fade for every output |
 | `ReadingPosition` | Decides where to read: measures the delay it needs, and follows the other clock |
@@ -211,12 +220,13 @@ A stream in the wrong format is noise at full level. So the format must be named
 
 ## Known gaps
 
-- **There is no limiter and no protection for ears.** Section 9 requires one in everything that plays into headphones, and `NetworkToCard` is not such a product: it gives what it gets, also above full level. Whoever plays its sound into headphones must limit it after that.
-- **Nobody has tried `TonewireAudio` with a real sound card.** The tests use threads that behave like one. How exact the times of a real card are, and what it does when it is unplugged or changes its rate, is still open.
+- **There is no limiter and no protection for ears, except in `CuePlayer`.** Section 9 requires one in everything that plays into headphones, and `NetworkToCard` is not such a product: it gives what it gets, also above full level. Whoever plays its sound into headphones must limit it after that.
+- **Nobody has tried `TonewireAudio` with a real sound card, only with our own virtual one.** The tests use threads that behave like one. How exact the times of a real card are, and what it does when it is unplugged or changes its rate, is still open.
 - If a card that records loses a single block of less than 1 ms, for example 64 frames at 96 kHz, nobody notices, and there may be a click. A lower limit could mistake an inexact time of the card for a gap. Only real cards can show how exact they are.
 - A card that asks for its sound more than half a second before it plays it stays silent. If the clocks are more than 300 millionths apart, there is a short pause every few seconds, without a click.
 - `TonewireNet` does not read the clock of a talker yet, although `ClockEstimator` could. `NetworkToCard` follows the streams while it plays them, but nothing that we send follows one. That must never happen by surprise, and how to recognise a safe one is still open (section 7).
 - It sends no RTCP sender reports, although section 6 recommends them for class F.
+- **Nobody has tried `NetworkClockLeader` in a real network, or our card behind another clock in a real macOS.** Both have run for hours in artificial time, and over the loopback interface.
 - **Nobody has tried `NetworkClock` with a real clock.** Because it asks nothing, it does not know how long the messages are on their way, so its time is late by that much. In a wired network that should be well below 0.1 ms. For messages that are up to 0.3 ms late, and all delays equally likely, ten seconds are not always enough to know the speed to 5 millionths. After a minute it is always better than 1.
 - macOS lets a program open the ports 319 and 320 only for all addresses together. What goes to the group reaches everybody, but a packet for this computer alone goes to whoever opened the port first. If that was a `NetworkClock`, another program on the same computer that uses these ports for messages to itself does not get them. A program that does not share the ports cannot start as long as a `NetworkClock` runs.
 - It sends 48 kHz in packets of 1 ms, nothing else. L16 is only rounded, without dither.
@@ -224,7 +234,7 @@ A stream in the wrong format is noise at full level. So the format must be named
 - It takes the same address of our own as proof that it is still the same network. If another network happens to give this computer the same address, it goes on there without listening first.
 - It refuses Wi-Fi only if the system says for certain that it is Wi-Fi. Adapters call themselves many things, and a bridge does not say what is behind it: an access point at the end of a cable, or Wi-Fi that shares a bridge with a cable, stays unnoticed. If an interface becomes Wi-Fi without any other sign, that takes up to five seconds.
 - The version in an announcement counts the seconds since 1900. As long as the program runs, it never falls back. If the clock of the computer is turned back between two runs, only the app can prevent that: store the version from `SendingStatus.announcement` and give it back as `lastVersion`.
-- The tests of `TonewireNet` run over the loopback interface. Nobody has tried it with a real cable, switch or adapter, or with a talker that is not one of our tests.
+- The tests of `TonewireNet` run over the loopback interface. With a real cable, two adapters and a switch it has run on one Mac, and only with Tonewire for Windows on the other side.
 - L16 with three or six channels may stay silent if it begins with loud white noise, a square wave or a loud sine above 4 kHz: that can look the same as L24. The first of every three channels can be heard before the others, because it is the same in both formats.
 - After complete silence, very quiet L24 can be missing for up to one second, once per stream: until then nobody can tell it from L16.
 - If a talker changes frames, channels and format while it plays, and keeps everything else, the first packets cannot be recognised: one if it should be L16, up to four if it should be L24. They are heard for 1 to 4 ms.

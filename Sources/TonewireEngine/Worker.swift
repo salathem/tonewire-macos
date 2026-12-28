@@ -28,6 +28,11 @@ final class Worker {
         var delay: @Sendable (_ measured: Int64?, _ wanted: Int64) -> Int64? = { measured, _ in measured }
         /// The oldest driver that has everything we need.
         var neededDriver = 1
+        var clocks: any EngineClocks = NoClocks()
+        /// Lets somebody listen to what goes out.
+        var tap: @Sendable (_ source: any BlockSource, _ slot: Int) -> any BlockSource = { source, _ in
+            source
+        }
     }
 
     /// What somebody wants.
@@ -58,6 +63,9 @@ final class Worker {
     /// If something is stuck for so long that should heal by itself, it begins anew.
     static let stuckPatience = 60 * FrameTime.second
     private static let lookAgainAfter = FrameTime.second
+    private static let steersEvery = FrameTime.second
+    /// The first one whose clock can be led.
+    private static let driverWithClock = 2
     private static let soundsFor = 2 * FrameTime.second
     /// About -70 dB. Below that nobody hears anything.
     private static let silence: Float = 0.0003
@@ -85,6 +93,9 @@ final class Worker {
     private var stuckSince: Int64?
     private var lastSound: Int64?
     private var asleep: Int64?
+    private var steering = CardSteering()
+    private var steered: Int64?
+    private var isLeading = false
     /// The last light that was not orange, and when.
     private var lastGood: (light: Light, time: Int64)?
 
@@ -99,13 +110,14 @@ final class Worker {
     ///   - asleep: How long the computer has been asleep so far since it was switched on.
     ///   - hasNews: Something may have changed at the card.
     func step(at now: Int64, asleep: Int64 = 0, _ wish: Wish, hasNews: Bool = false) -> Report {
-        if wish.setup != setup { begin(wish.setup) }
+        if wish.setup != setup { begin(wish.setup, wish.incoming) }
         if let setup, let listening {
-            listening.listen(to: wish.incoming, setup, at: now)
             adjustCard(setup, wish.incoming)
+            listening.listen(to: wish.incoming, setup, frames: frames, at: now)
         }
         if asleep - (self.asleep ?? asleep) > FrameTime.second { wakeUp(at: now) }
         self.asleep = asleep
+        parts.clocks.work(at: now)
         if hasNews {
             toNetwork.hurry()
             fromNetwork.hurry()
@@ -127,6 +139,7 @@ final class Worker {
         } else {
             report.light = light(first([reason] + Self.reasons(report.incoming)), .green, at: now)
         }
+        report.isCardLed = lead(at: now)
         if report.isCardOutdated, case .orange(.cardFails) = report.light {
             report.light = .orange(.cardOutdated)
         }
@@ -156,19 +169,26 @@ final class Worker {
         sending?.outlet.stop()
         listening?.stop()
         (sending, listening, setup) = (nil, nil, nil)
+        parts.clocks.use(nil)
     }
 
     // MARK: - Beginning anew
 
-    private func begin(_ new: Setup?) {
-        if let new, setup?.isSameWork(as: new) == true { return adjust(to: new) }
+    private func begin(_ new: Setup?, _ incoming: Incoming) {
+        let restart = Restart(from: setup, to: new, incoming)
+        guard let new, restart.contains(.sending) else {
+            // Only the delay is another one. The streams go on, and nobody has to listen for twelve seconds.
+            setup = new
+            if let new { sending?.setDelay(new.sendDelay) } else { stop() }
+            return
+        }
+        if new.interface != setup?.interface { parts.clocks.use(new.interface) }
         // What comes in can play on if neither the card nor the cable is another one.
-        let staysOnCard = new?.channels == setup?.channels
-        if !staysOnCard { closeCard() }
-        if !staysOnCard || new?.interface != setup?.interface {
+        if new.channels != setup?.channels { closeCard() }
+        if restart.contains(.receiving) {
             fromNetwork.close(card)
             listening?.stop()
-            listening = new.map { Listening($0, parts) }
+            listening = Listening(new, parts)
         }
         setup = new
         (hasAsked, looked, withoutDriverSince, lastSound) = (false, nil, nil, nil)
@@ -176,16 +196,9 @@ final class Worker {
         beginSending()
     }
 
-    /// Only the delay is another one. The streams go on, and nobody has to listen for twelve seconds.
-    private func adjust(to new: Setup) {
-        setup = new
-        sending?.setDelay(new.sendDelay)
-    }
-
     /// With other blocks both sides have to be opened anew. That is a pause of a moment.
     private func adjustCard(_ setup: Setup, _ incoming: Incoming) {
-        let receiving = [setup.receiveDelay] + incoming.streams.compactMap(\.delay)
-        let new = SoundDelay.cardFrames(sending: setup.sendDelay, receiving: receiving)
+        let new = setup.cardFrames(incoming)
         guard new != frames else { return }
         frames = new
         // Something else may have changed too since it last looked.
@@ -202,12 +215,12 @@ final class Worker {
         toNetwork.startOver()
         sending?.outlet.stop()
         (lostClockSince, stuckSince, lastGood) = (nil, nil, nil)
-        sending = setup.flatMap { $0.sends ? Sending($0, lastVersion: lastVersion, parts.openOutlet) : nil }
+        sending = setup.flatMap { $0.sends ? Sending($0, lastVersion: lastVersion, parts) : nil }
     }
 
     /// Usually everything goes on by itself.
     private func wakeUp(at now: Int64) {
-        sending?.outlet.wakeUp()
+        parts.clocks.wakeUp()
         toNetwork.wakeUp(at: now)
         fromNetwork.wakeUp(at: now)
         looked = nil
@@ -301,6 +314,27 @@ final class Worker {
         return reason
     }
 
+    /// Lets our own card run as fast as the network, or as the device that somebody has chosen. Then nothing
+    /// has to be converted any more on the way between them. `true`: it does.
+    ///
+    /// **It only helps.** With an older driver everything works as without it: a `ClockBridge` makes up for
+    /// any difference. The driver forgets every wish after ten seconds, and then goes back gently by itself.
+    private func lead(at now: Int64) -> Bool {
+        guard steered.map({ now - $0 >= Self.steersEvery }) ?? true else { return isLeading }
+        steered = now
+        guard state.driver?.version ?? 1 >= Self.driverWithClock, let source = parts.clocks.lead(at: now)
+        else {
+            // Whoever comes next is somebody else.
+            steering = CardSteering()
+            isLeading = false
+            return false
+        }
+        let speed = steering.wish(following: source, card: card.clock(), now: now)
+        if let speed { card.lead(speed) }
+        isLeading = speed != nil
+        return isLeading
+    }
+
     // MARK: - What goes out
 
     private func send(
@@ -314,6 +348,7 @@ final class Worker {
             ?? (parts.flows(sending.toNetwork, now) ? nil : .preparing)
         report.light = light(reason, isInTime(all, at: now) ? .green : .yellow, at: now)
         report.isSending = all.contains { $0?.state == .sending }
+        report.gaps = Self.gaps(all.compactMap { $0?.gaps })
         if report.isSending {
             report.outgoingDelay = parts.delay(sending.delay, Int64(setup.sendDelay) * FrameTime.millisecond)
         }
@@ -323,6 +358,15 @@ final class Worker {
             status?.announcement.map { Report.Description(name: setup.streamName(slot), text: $0.sdp) }
         }
         renewIfStuck(all, reason, at: now)
+    }
+
+    /// One thread sends all streams, so all of them have the same pauses. But every one loses packets of its
+    /// own.
+    private static func gaps(_ all: [SendingGaps]) -> OutgoingGaps? {
+        guard !all.isEmpty else { return nil }
+        return OutgoingGaps(
+            stalls: all.map(\.stalls).max() ?? 0, longestStall: all.map(\.longestStall).max() ?? 0,
+            leftOut: all.reduce(0) { $0 + $1.leftOut }, refused: all.reduce(0) { $0 + $1.refused })
     }
 
     /// `nil`: this stream goes out.

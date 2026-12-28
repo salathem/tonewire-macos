@@ -15,6 +15,7 @@ final class TestSource: BlockSource, @unchecked Sendable {
     /// Only used by the thread that calls.
     private var frame: Int64 = 0
     private let times = UnsafeMutablePointer<Int64>.allocate(capacity: capacity)
+    private let calls = UnsafeMutablePointer<Int64>.allocate(capacity: capacity)
     private let filled = Atomic(0)
     private let isInside = Atomic(false)
     private let holds = Atomic(false)
@@ -35,7 +36,10 @@ final class TestSource: BlockSource, @unchecked Sendable {
     /// Always the same value. If it begins or ends without a fade, that shows for certain.
     convenience init(constant: Float) { self.init { _, _ in constant } }
 
-    deinit { times.deallocate() }
+    deinit {
+        times.deallocate()
+        calls.deallocate()
+    }
 
     func fill(_ block: borrowing OutgoingBlock) -> Bool {
         if isInside.exchange(true, ordering: .acquiringAndReleasing) { overlaps.add(1, ordering: .relaxed) }
@@ -49,6 +53,7 @@ final class TestSource: BlockSource, @unchecked Sendable {
         let count = filled.load(ordering: .relaxed)
         if count < Self.capacity {
             times[count] = block.time
+            calls[count] = HostClock.now
             filled.store(count + 1, ordering: .releasing)
         }
         let hasSound = !isEmpty.load(ordering: .relaxed)
@@ -63,6 +68,8 @@ final class TestSource: BlockSource, @unchecked Sendable {
     /// How often it was called so far, and for which times.
     var count: Int { filled.load(ordering: .acquiring) }
     var blockTimes: [Int64] { Array(UnsafeBufferPointer(start: times, count: count)) }
+    /// When it was called.
+    var callTimes: [Int64] { Array(UnsafeBufferPointer(start: calls, count: count)) }
 
     /// Keeps the next block, and with it the thread that asks for it, until `letGo`. A real source must never do
     /// that. `false`: nobody asked.
@@ -77,8 +84,16 @@ final class TestSource: BlockSource, @unchecked Sendable {
     func suspendThread(for seconds: Double) async {
         guard let thread = pthread_t(bitPattern: thread.load(ordering: .relaxed)) else { return }
         let port = pthread_mach_thread_np(thread)
-        guard thread_suspend(port) == KERN_SUCCESS else { return }
-        await pause(seconds)
-        thread_resume(port)
+        await withCheckedContinuation { continuation in
+            // On a thread of its own, so that it takes exactly that long.
+            run("Suspends") {
+                let end = HostClock.now + Int64(seconds * 1e9)
+                if thread_suspend(port) == KERN_SUCCESS {
+                    mach_wait_until(HostClock.ticks(at: end))
+                    thread_resume(port)
+                }
+                continuation.resume()
+            }
+        }
     }
 }

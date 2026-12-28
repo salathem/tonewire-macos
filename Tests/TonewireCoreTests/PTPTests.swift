@@ -295,6 +295,43 @@ import TonewireTestSupport
         #expect(network.followed == nil)
     }
 
+    /// It announces itself twice per second, so its announcements are missed before its time is too old. Then
+    /// it comes back with another time. The old one must not count again, not even for a moment.
+    @Test("Gone, and back with another time", arguments: 0..<4) func backWithAnotherTime(phase: Int) {
+        var clock = TestClock(identity: TestClock.identity + 1)
+        clock.announcePower = -1
+        var listener = PTPListener()
+        var (now, tick, ahead, isOn) = (50 * FrameTime.second, 0, 1_000 * FrameTime.second, true)
+        /// One millisecond. Is there a clock, and is it the right one?
+        func step() -> (isValid: Bool, isRight: Bool) {
+            now += FrameTime.millisecond
+            if now % (125 * FrameTime.millisecond) == 0 {
+                tick += 1
+                let messages = tick % 4 == 0 ? [clock.announce(1)] : []
+                for bytes in messages + [clock.sync(1, sent: now + ahead)] where isOn {
+                    bytes.withUnsafeBytes { listener.take($0, arrival: now) }
+                }
+            }
+            guard let followed = listener.followed(at: now), now <= followed.isValidUntil
+            else { return (false, false) }
+            let (frame, since) = FrameTime.frame(at: now + ahead)
+            return (true, abs(followed.clock.time(of: frame) + since - Double(now)) < 100_000)
+        }
+        while tick < 80 + phase { _ = step() }
+        #expect(step() == (true, true))
+        isOn = false
+        var gone = 0
+        while step().isValid { gone += 1 }
+        #expect((1300...2100).contains(gone), "\(gone)")
+        (isOn, ahead) = (true, 77 * FrameTime.second)
+        var (wrong, right) = (0, 0)
+        for _ in 0..<3000 {
+            let now = step()
+            if now.isValid { if now.isRight { right += 1 } else { wrong += 1 } }
+        }
+        #expect(wrong == 0 && right > 1800, "\(wrong) \(right)")
+    }
+
     @Test("Another domain, no announcement, and rubbish next to it") func onlyWhatBelongsToIt() {
         let network = Network([
             device(1, ahead: 1000) { $0.domain = 3; $0.grandmaster.priority1 = 1 },

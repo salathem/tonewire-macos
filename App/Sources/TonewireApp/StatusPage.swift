@@ -5,204 +5,81 @@ import SwiftUI
 import TonewireCore
 import TonewireEngine
 
-/// What the window shows once everything is set up. Whatever goes out cannot be disturbed here.
+/// What the window shows once everything is set up: what goes out on the left, what comes in on the right.
 struct StatusPage: View {
     let model: AppModel
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            LightView(model: model)
-            Divider()
-            if let setup = model.report.setup, setup.sends {
-                SendingView(model: model, setup: setup)
-                Divider()
+        let channels = model.report.setup?.channels ?? 2
+        VStack(alignment: .leading, spacing: Look.betweenFields) {
+            HStack(alignment: .top, spacing: Look.betweenFields) {
+                FieldView(model: model, content: model.sending)
+                FieldView(model: model, content: model.receiving)
             }
-            IncomingView(model: model)
-            Divider()
-            HStack(alignment: .center) {
-                if model.showsDelay {
-                    Text(Words.delayRemark.text).font(.caption).foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                Spacer(minLength: 12)
-                Button(Words.changeSettings.text) { model.askToChange() }.font(.callout)
-            }
-        }
-        .padding(20)
-    }
-}
-
-private struct LightView: View {
-    let model: AppModel
-
-    var body: some View {
-        let explanation = Explanation(model.report)
-        HStack(alignment: .center, spacing: 16) {
-            Image(systemName: model.report.light.symbol)
-                .font(.system(size: 30, weight: .bold))
-                .foregroundStyle(.black.opacity(0.75))
-                .frame(width: 66, height: 66)
-                .background(model.report.light.color.gradient, in: .circle)
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 4) {
-                Text(explanation.title).font(.title2.bold())
-                Text(explanation.text).foregroundStyle(.secondary)
-                if let detail = explanation.detail {
-                    Text(detail).font(.caption).foregroundStyle(.tertiary).textSelection(.enabled)
-                }
-                if let help = explanation.help {
-                    Button(Words.openSystemSettings.text) { model.openSettings(help) }.controlSize(.small)
-                }
-                if model.report.isCardOutdated, model.report.light != .orange(.cardOutdated) {
-                    WarningText(text: Words.cardOutdatedText.text)
-                }
-            }
-            .fixedSize(horizontal: false, vertical: true)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-}
-
-/// What programs play into the card, and where it goes.
-private struct SendingView: View {
-    let model: AppModel
-    let setup: Setup
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .firstTextBaseline) {
-                Text(model.activity).font(.headline).fixedSize(horizontal: false, vertical: true)
+            CueLine(model: model, channels: channels).frame(height: 21).padding(.horizontal, 4)
+            HStack(spacing: 6) {
+                CueText(model: model)
                 Spacer(minLength: 8)
-                if let delay = model.report.outgoingDelay {
-                    Text(Words.delayIs.with(AppModel.milliseconds(delay))).font(.callout)
-                        .foregroundStyle(.secondary).monospacedDigit().fixedSize()
-                }
+                Button(Words.changeSettings.text) { model.beginChange() }.fixedSize()
             }
-            // Nobody can choose a card that is not there.
-            if model.report.programs.isEmpty, model.report.light.isFine {
-                HintText(text: Words.chooseCard.with(model.report.cardName ?? setup.name))
-            }
-            LevelBars(board: model.board, channels: setup.channels)
-            HStack {
-                Text(Self.address(setup)).textSelection(.enabled).foregroundStyle(.secondary)
-                Spacer()
-                copyButton
-            }
-            .font(.callout)
+            .frame(height: 21).padding(.horizontal, 4)
         }
-    }
-
-    /// A device takes the description of one stream at a time. So with several of them, somebody chooses one.
-    @ViewBuilder private var copyButton: some View {
-        let descriptions = model.report.descriptions
-        if descriptions.count > 1 {
-            Menu(model.copied == nil ? Words.copyDescription.text : Words.copied.text) {
-                ForEach(descriptions, id: \.name) { one in Button(one.name) { model.copy(one) } }
-            }
-            .fixedSize()
-        } else {
-            Button(model.copied == nil ? Words.copyDescription.text : Words.copied.text) {
-                if let one = descriptions.first { model.copy(one) }
-            }
-            .disabled(descriptions.isEmpty)
-        }
-    }
-
-    private static func address(_ setup: Setup) -> String {
-        // All of them only differ in the last number, see `Setup.problem`.
-        let last = setup.streamCount > 1 ? "–\(setup.groups[setup.streamCount - 1] & 0xFF)" : ""
-        // As a text, because nobody writes a port with a separator.
-        return Words.addressIs.with(IPv4.text(setup.firstGroup) + last, "\(setup.port)")
+        .font(.system(size: 12))
+        .padding(Look.margin)
+        .frame(width: Look.windowWidth(channels))
+        .background(Color(Look.window))
+        #if DEMO
+        .overlay { DetailsInside(model: model) }
+        #endif
+        .font(.system(size: 12))
     }
 }
 
-/// What comes from the network, and on which inputs of the card it lies.
-private struct IncomingView: View {
-    let model: AppModel
-    /// More of them scroll, so that the window always fits on a small screen.
-    private static let limit = 3
+/// With what somebody listens to a single channel, and how loud.
+private struct CueLine: View {
+    @Bindable var model: AppModel
+    let channels: Int
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(Words.incomingHeadline.text).font(.headline)
-            let all = model.report.incoming
-            if all.isEmpty {
-                if model.hasLostIncoming { WarningText(text: Words.incomingLost.text) } else {
-                    HintText(text: Words.incomingNone.text)
-                }
-            } else if all.count > Self.limit {
-                ScrollView { rows(all).padding(.trailing, 2) }.frame(height: 172)
-            } else { rows(all) }
-            // Nobody hears anything until a program takes it from there.
-            if !all.isEmpty, model.report.programs.isEmpty, let name = model.report.cardName {
-                HintText(text: Words.chooseCardAsInput.with(name))
-            }
-            Button(Words.addStream.text) { model.beginChoice() }.font(.callout)
-        }
-    }
-
-    private func rows(_ all: [IncomingReport]) -> some View {
-        VStack(spacing: 9) { ForEach(all) { IncomingRow(model: model, report: $0) } }
-    }
-}
-
-private struct IncomingRow: View {
-    let model: AppModel
-    let report: IncomingReport
-
-    var body: some View {
-        let stream = report.stream
-        VStack(alignment: .leading, spacing: 3) {
-            HStack(spacing: 8) {
-                Image(systemName: report.state.symbol).foregroundStyle(report.state.color)
-                    .frame(width: 16).accessibilityHidden(true)
-                Text(stream.name).lineLimit(1).truncationMode(.middle)
-                Spacer(minLength: 4)
-                Text(AppModel.inputs(stream.inputs)).font(.callout).foregroundStyle(.secondary)
-                    .monospacedDigit()
-                    .fixedSize()
-                LevelStrip(board: model.board, place: .incoming(stream.slot), channels: 0..<stream.channels)
-                    .frame(width: 56, height: 18)
-                Button { model.askToRemove(report) } label: { Image(systemName: "minus.circle") }
-                    .buttonStyle(.borderless)
-                    .help(Words.removeStream.with(stream.name))
-                    .accessibilityLabel(Words.removeStream.with(stream.name))
-            }
-            VStack(alignment: .leading, spacing: 3) {
-                if let sentence = Explanation.sentence(report, model.report.setup) {
-                    Text(sentence).font(.caption).foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                // Only numbers. Whoever wants another delay clicks on them.
-                Button { model.editDelay(of: stream.slot) } label: {
-                    HStack(spacing: 3) {
-                        Text(AppModel.numbers(report)).monospacedDigit()
-                        Image(systemName: isEdited ? "chevron.down" : "chevron.right").imageScale(.small)
-                    }
-                    .font(.caption).foregroundStyle(.secondary)
-                }
-                .buttonStyle(.plain)
-                .help(Words.numbersHelp.text)
-                .accessibilityLabel(Words.delayChange.with(stream.name))
-                .accessibilityValue(AppModel.numbers(report))
-                if isEdited { editor }
-            }
-            .padding(.leading, 24)
-        }
-    }
-
-    private var isEdited: Bool { model.editedSlot == report.stream.slot }
-
-    private var editor: some View {
         HStack(spacing: 8) {
-            MillisecondField(
-                title: Words.delayOf.with(report.stream.name), range: SoundDelay.receiving,
-                value: Binding {
-                    report.stream.delay ?? model.report.setup?.receiveDelay ?? SoundDelay.usual
-                } set: { model.change(delay: $0, of: report.stream) })
-            Spacer()
-            Button(Words.delayLikeAll.text) { model.change(delay: nil, of: report.stream) }
-                .disabled(report.stream.delay == nil).controlSize(.small)
+            Text(Words.listenWith.text).foregroundStyle(.quiet).fixedSize()
+            Picker(Words.listenWith.text, selection: $model.cueDevice) {
+                Text(Words.listenWithNothing.text).tag(String?.none)
+                if let gone = model.cueDevice, !model.cueDevices.contains(where: { $0.id == gone }) {
+                    Text(Words.listenWithMissing.with(model.cueDeviceName ?? gone)).tag(String?.some(gone))
+                }
+                ForEach(model.cueDevices) { Text($0.name).tag(String?.some($0.id)) }
+            }
+            .labelsHidden().buttonSizing(.flexible).controlSize(.small)
+            .frame(width: Look.outputsWidth(channels))
+            Slider(value: $model.cueVolume, in: CueVolume.range) { Text(Words.volume.text) }
+                .labelsHidden().controlSize(.small).frame(width: 80).padding(.leading, 6)
+                .help("\(Words.volume.text): \(Int(model.cueVolume.rounded())) dB")
+                .disabled(model.cueDevice == nil)
+            Spacer(minLength: 0)
+        }
+        .disabled(!model.hasCue)
+    }
+}
+
+/// What somebody is listening to. Otherwise, where the clock comes from.
+private struct CueText: View {
+    let model: AppModel
+
+    var body: some View {
+        if let problem = model.cueProblem {
+            Text(problem).font(.system(size: 9.5)).foregroundStyle(Color(Look.orange)).lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true).help(problem)
+        } else if model.cueState == .waiting {
+            Text(Words.incomingChecking.text).foregroundStyle(.quiet)
+        } else if model.cueState == .playing, let heard = model.heard {
+            HStack(spacing: 6) {
+                Image(systemName: "headphones")
+                Text(AppModel.text(heard))
+            }
+            .foregroundStyle(Color(Look.blueWords))
+        } else {
+            Text(model.clockText).foregroundStyle(.quiet).lineLimit(1)
         }
     }
 }
@@ -226,10 +103,17 @@ struct MillisecondField: View {
                 .frame(width: 48).accessibilityLabel(title)
                 .focused($isWriting)
                 .onSubmit(finish)
+                // Whoever gives up does not want what is only half written.
+                .onKeyPress(.escape) {
+                    text = "\(value)"
+                    return .ignored
+                }
                 .onChange(of: isWriting) { if !$1 { finish() } }
                 .onChange(of: text) { if isLive { take() } }
             Text(verbatim: "ms").foregroundStyle(.secondary).accessibilityHidden(true)
+            // The usual arrows are only twelve points high each.
             Stepper(title, value: Binding { value } set: { change(to: $0) }, in: range).labelsHidden()
+                .controlSize(.large)
         }
         .fixedSize()
         .onAppear { text = "\(value)" }

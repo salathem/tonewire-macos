@@ -32,7 +32,7 @@
 
 /// The version of the driver. It is written only here, and build.sh puts it into the bundle too. It rises
 /// when the driver changes, and only then: that is how the app sees whether the installed one is outdated.
-#define VERSION "1"
+#define VERSION "2"
 
 #define BUNDLE_ID "org.tonewire.driver"
 #define CARD_UID "org.tonewire.card"
@@ -40,8 +40,8 @@
 #define MODEL_UID "org.tonewire.model"
 #define MANUFACTURER "Tonewire"
 
-/// What only this driver has, see `own`. The app writes the same three.
-enum { OWN_VERSION = 'tver', OWN_CONFIG = 'tcfg', OWN_CLIENTS = 'tcli' };
+/// What only this driver has, see `own`. The app writes the same four.
+enum { OWN_VERSION = 'tver', OWN_CONFIG = 'tcfg', OWN_CLIENTS = 'tcli', OWN_CLOCK = 'tclk' };
 
 enum { CARD = 0, BACK = 1, DEVICES = 2 };
 enum { CHANNELS = 64, FIRST_CHANNELS = 2, NAME_LIMIT = 64 };
@@ -73,6 +73,17 @@ static _Atomic UInt32 gReferences;
 /// writes them, before it sets `gHost`.
 static UInt64 gBeginning;
 static mach_timebase_info_data_t gTimebase;
+
+/// Only a test has a time of its own.
+#ifndef TICKS_NOW
+#define TICKS_NOW mach_absolute_time
+#endif
+// `mach_absolute_time` only reads a counter of the processor. Apple just has not marked it as fit for real
+// time.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wfunction-effects"
+static inline UInt64 ticksNow(void) CA_REALTIME_API { return TICKS_NOW(); }
+#pragma clang diagnostic pop
 
 /// The host often waits for an answer from us, and could hold something itself that it needs for a call of
 /// ours. So everything goes through here. `initialize` makes the queue before it sets `gHost`.
@@ -211,9 +222,17 @@ static void get(Slot *ring, SInt64 frame, UInt32 frames, UInt32 channels, Float3
 }
 
 // MARK: - Clock
+//
+// Normally the clock is the one of the Mac. The app can lead it with `OWN_CLOCK`: a little faster or slower,
+// so that the card runs exactly as fast as the network or another device. Then nobody has to convert
+// anything.
+//
+// The speed only changes at a point, and only by STEP. So the time line has no gap and no jump. With every
+// wish the driver plans all points until it is back at the speed of the Mac. If the app does not repeat its
+// wish, for example because it has crashed, that is just what happens. Nobody has to notice it.
 
-/// The last point the clock has named, `elapsed` ticks after its beginning: its number, and after how many
-/// ticks.
+/// The last point the clock of the Mac has named, `elapsed` ticks after its beginning: its number, and after
+/// how many ticks.
 ///
 /// Each one is calculated from whole numbers, never from the one before. So no error ever grows, not even
 /// after days, and the clock needs no memory. Point n comes after n * PERIOD / RATE seconds, and a second has
@@ -223,6 +242,75 @@ static void lastPoint(UInt64 elapsed, mach_timebase_info_data_t timebase, UInt64
     const unsigned __int128 below = (unsigned __int128)RATE * timebase.numer;
     *number = (UInt64)((((unsigned __int128)elapsed + 1) * below - 1) / above);
     *ticks = (UInt64)(*number * above / below);
+}
+
+/// Speeds are in millionths, compared with the clock of the Mac. The speed changes by STEP at most from one
+/// point to the next, that is by 29 millionths in a second. A wish counts for LED points, or ten seconds.
+enum { LIMIT = 500, STEP = 10, LED = 30 };
+/// So many points one plan has at most: until the wish ends, and then all the way back.
+enum { PLANNED = 96 };
+_Static_assert(PLANNED >= LED + LIMIT / STEP + 3, "A plan does not fit");
+
+/// Ticks since the beginning, with 64 binary places. So nothing is lost when one plan follows another.
+typedef unsigned __int128 Fine;
+
+/// Point `first + i` comes at `ticks[i]`. After the last one all follow at the speed of the Mac, each
+/// `gPeriod` after the one before.
+typedef struct {
+    _Atomic UInt64 first, last, ticks[PLANNED];
+    _Atomic UInt64 rest;   // the binary places of the last one
+} Plan;
+
+/// The time between two points at the speed of the Mac. Only `initialize` writes it, like `gBeginning`.
+static Fine gPeriod;
+/// Rounded up. Then whole ticks come out right for as long as anybody lives.
+static Fine periodOf(mach_timebase_info_data_t timebase) {
+    const Fine above = (Fine)PERIOD * 1000000000 * timebase.denom, below = (Fine)RATE * timebase.numer;
+    return ((above << 64) + below - 1) / below;
+}
+
+/// Which plan counts, and the last point that anybody has been told. Both are one single atomic value, and a
+/// new plan never changes a point that is already named. So every point has one time only, whoever asks for
+/// it. Plan 0 is none: the clock of the Mac, right from the beginning.
+static _Atomic UInt64 gClock;
+enum { PLAN_SHIFT = 48, PLANS = 4 };
+#define NAMED (((UInt64)1 << PLAN_SHIFT) - 1)
+static Plan gPlans[PLANS];
+
+typedef struct { UInt64 number, ticks; } Moment;
+
+/// While somebody replaces the plan, this can read nonsense. Whoever calls it must look afterwards whether
+/// the plan is still the same.
+static Moment pointIn(Plan *plan, UInt64 elapsed) CA_REALTIME_API {
+    const UInt64 first = atomic_load_explicit(&plan->first, memory_order_relaxed);
+    UInt64 i = atomic_load_explicit(&plan->last, memory_order_relaxed) % PLANNED;
+    UInt64 ticks = atomic_load_explicit(&plan->ticks[i], memory_order_relaxed);
+    if (ticks <= elapsed) {
+        const Fine end = (Fine)ticks << 64 | atomic_load_explicit(&plan->rest, memory_order_relaxed);
+        const UInt64 more = (UInt64)(((((Fine)elapsed + 1) << 64) - 1 - end) / gPeriod);
+        return (Moment){first + i + more, (UInt64)((end + more * gPeriod) >> 64)};
+    }
+    while (i > 0 && ticks > elapsed) ticks = atomic_load_explicit(&plan->ticks[--i], memory_order_relaxed);
+    return (Moment){first + i, ticks};
+}
+
+/// The last point of the clock, and it is named with that. It waits for nobody: it only begins again if
+/// somebody else has just named a point or made a plan.
+static Moment pointNow(void) CA_REALTIME_API {
+    UInt64 clock = atomic_load(&gClock);
+    while (true) {
+        Moment point;
+        const UInt64 elapsed = ticksNow() - gBeginning;
+        if (clock >> PLAN_SHIFT == 0) lastPoint(elapsed, gTimebase, &point.number, &point.ticks);
+        else point = pointIn(&gPlans[(clock >> PLAN_SHIFT) % PLANS], elapsed);
+        atomic_thread_fence(memory_order_acquire);
+        const UInt64 named = clock & NAMED, new = (clock & ~NAMED) | point.number;
+        if (point.number <= named) {
+            const UInt64 now = atomic_load(&gClock);
+            if (now >> PLAN_SHIFT == clock >> PLAN_SHIFT) return point;
+            clock = now;
+        } else if (atomic_compare_exchange_strong(&gClock, &clock, new)) return point;
+    }
 }
 
 // MARK: - Configuration
@@ -242,7 +330,8 @@ static Config gWish;
 static UInt64 gAsked[DEVICES];
 
 /// What `settle` still has to do. Under `gLock`.
-enum { NEW_DEVICES = 1, NEW_CONFIG = 2, NEW_CLIENTS = 4, STORE = 8, CHANGE = 16, NEW_ACTIVE = 32 };
+enum { NEW_DEVICES = 1, NEW_CONFIG = 2, NEW_CLIENTS = 4, NEW_CLOCK = 8, STORE = 16, CHANGE = 32 };
+enum { NEW_ACTIVE = 64 };
 static UInt32 gNews;
 static inline UInt32 newActive(UInt32 device, int side) {
     return (UInt32)NEW_ACTIVE << (2 * device + (UInt32)side);
@@ -459,7 +548,7 @@ static void settle(void *nothing) {
 
     #define GLOBAL(what) (AudioObjectPropertyAddress){ \
         what, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain}
-    AudioObjectPropertyAddress addresses[4];
+    AudioObjectPropertyAddress addresses[5];
     UInt32 count = 0;
     if (news & NEW_DEVICES) {
         addresses[count++] = GLOBAL(kAudioPlugInPropertyDeviceList);
@@ -468,6 +557,7 @@ static void settle(void *nothing) {
     const UInt32 first = count;   // From here on it is our own, and that is told at the back too, see `own`
     if (news & NEW_CONFIG) addresses[count++] = GLOBAL(OWN_CONFIG);
     if (news & NEW_CLIENTS) addresses[count++] = GLOBAL(OWN_CLIENTS);
+    if (news & NEW_CLOCK) addresses[count++] = GLOBAL(OWN_CLOCK);
     if (count > 0) host->PropertiesChanged(host, kAudioObjectPlugInObject, count, addresses);
     const AudioObjectID back = objectID(stateOf(BACK).life, BACK, DEVICE);
     if (count > first) host->PropertiesChanged(host, back, count - first, &addresses[first]);
@@ -544,6 +634,124 @@ static OSStatus configure(CFTypeRef value) {
     if (!isFulfilled(CARD) || !isFulfilled(BACK)) gNews |= CHANGE;
     unlockAndSettle();
     release(unused);
+    return noErr;
+}
+
+// MARK: - Leading the clock
+
+/// The plan that counts, exactly and with its speeds. `speeds[i]` counts from point `first + i` to the next
+/// one. Under `gLock`. Without a plan, `count` is 0.
+static struct { UInt64 first; UInt32 count; Fine times[PLANNED]; Float64 speeds[PLANNED]; } gExact;
+
+/// What the app has wished last, and the point at which that ends. Under `gLock`.
+static Float64 gLedAt;
+static UInt64 gLedUntil;
+/// Everybody has been told that somebody leads. Under `gLock`.
+static bool gIsLedTold;
+
+/// Under `gLock`.
+static Fine exactTimeOf(UInt64 number) {
+    if (gExact.count == 0) {
+        const Fine above = (Fine)PERIOD * 1000000000 * gTimebase.denom, below = (Fine)RATE * gTimebase.numer;
+        const Fine ticks = number * above / below, rest = number * above % below;
+        return (ticks << 64) + ((rest << 64) + below - 1) / below;
+    }
+    const UInt64 i = number - gExact.first;
+    if (i < gExact.count) return gExact.times[i];
+    return gExact.times[gExact.count - 1] + (i - gExact.count + 1) * gPeriod;
+}
+/// Under `gLock`.
+static Float64 speedFrom(UInt64 number) {
+    const UInt64 i = number - gExact.first;
+    return i < gExact.count ? gExact.speeds[i] : 0;
+}
+
+/// Under `gLock`. Plans from the point after the next one on. The time until the next one may already be
+/// over, and somebody may have been told how long it is.
+static void lead(Float64 speed) {
+    UInt64 clock = atomic_load(&gClock), next, named;
+    __typeof__(gExact) exact;
+    do {
+        // Only so that nobody plans the past: if no program plays, the last named point may be hours ago.
+        named = pointNow().number;
+        clock = atomic_load(&gClock);
+        if ((clock & NAMED) > named) named = clock & NAMED;
+        next = (clock >> PLAN_SHIFT) % 0xFFFF + 1;
+
+        exact.first = named;
+        exact.times[0] = exactTimeOf(named), exact.speeds[0] = speedFrom(named);
+        exact.times[1] = exactTimeOf(named + 1);
+        for (exact.count = 2;; exact.count++) {
+            const UInt32 i = exact.count - 1;
+            const Float64 aim = i <= LED ? speed : 0, before = exact.speeds[i - 1];
+            exact.speeds[i] = before + fmax(-STEP, fmin(STEP, aim - before));
+            if (i > LED && exact.speeds[i] == 0) break;
+            const Float64 part = exact.speeds[i] / 1e6;
+            const Float64 change = (Float64)gPeriod * (-part / (1 + part));   // Faster means shorter
+            exact.times[i + 1] = exact.times[i] + gPeriod + (Fine)(__int128)change;
+        }
+
+        Plan *plan = &gPlans[next % PLANS];
+        // Whoever still reads this old plan and finds something new in it, must also find that it is old.
+        atomic_thread_fence(memory_order_release);
+        const Fine end = exact.times[exact.count - 1];
+        atomic_store_explicit(&plan->first, exact.first, memory_order_relaxed);
+        atomic_store_explicit(&plan->last, exact.count - 1, memory_order_relaxed);
+        atomic_store_explicit(&plan->rest, (UInt64)end, memory_order_relaxed);
+        for (UInt32 i = 0; i < exact.count; i++) {
+            atomic_store_explicit(&plan->ticks[i], (UInt64)(exact.times[i] >> 64), memory_order_relaxed);
+        }
+        // Has somebody named another point meanwhile, this plan came too late.
+    } while (!atomic_compare_exchange_strong(&gClock, &clock, next << PLAN_SHIFT | named));
+    gExact = exact;
+    gLedAt = speed;
+    gLedUntil = named + 1 + LED;
+}
+
+/// Under `gLock`. Does the last wish still count?
+static bool isLed(void) { return pointNow().number < gLedUntil; }
+
+/// After every wish, once its time is over. Has another wish come meanwhile, there is nothing to tell.
+static void noticeEnd(void *nothing) {
+    (void)nothing;
+    os_unfair_lock_lock(&gLock);
+    if (gIsLedTold && !isLed()) gIsLedTold = false, gNews |= NEW_CLOCK;
+    unlockAndSettle();
+}
+
+/// NULL if there was no memory.
+static CFDictionaryRef copyClock(void) {
+    os_unfair_lock_lock(&gLock);
+    const Moment point = pointNow();
+    const bool led = point.number < gLedUntil;
+    const Float64 wished = led ? gLedAt : 0, now = speedFrom(point.number);
+    os_unfair_lock_unlock(&gLock);
+    const SInt64 frame = (SInt64)(point.number * PERIOD), time = (SInt64)(gBeginning + point.ticks);
+    const void *keys[] = {CFSTR("led"), CFSTR("ppm"), CFSTR("now"), CFSTR("frame"), CFSTR("time")};
+    const void *values[] = {
+        led ? kCFBooleanTrue : kCFBooleanFalse,
+        CFNumberCreate(NULL, kCFNumberFloat64Type, &wished), CFNumberCreate(NULL, kCFNumberFloat64Type, &now),
+        CFNumberCreate(NULL, kCFNumberSInt64Type, &frame), CFNumberCreate(NULL, kCFNumberSInt64Type, &time)};
+    const CFDictionaryRef clock = newDictionary(keys, values, 5);
+    for (int i = 1; i < 5; i++) release(values[i]);
+    return clock;
+}
+
+static OSStatus steer(CFTypeRef value) {
+    Float64 speed;
+    if (!value || CFGetTypeID(value) != CFDictionaryGetTypeID()) return kAudioHardwareIllegalOperationError;
+    const CFTypeRef number = CFDictionaryGetValue(value, CFSTR("ppm"));
+    if (!number || CFGetTypeID(number) != CFNumberGetTypeID()) return kAudioHardwareIllegalOperationError;
+    const bool isReadable = CFNumberGetValue(number, kCFNumberFloat64Type, &speed);
+    // NaN fails the comparison too.
+    if (!isReadable || !(fabs(speed) <= (Float64)LIMIT)) return kAudioHardwareIllegalOperationError;
+    os_unfair_lock_lock(&gLock);
+    if (!gIsLedTold || speed != gLedAt) gNews |= NEW_CLOCK;
+    lead(speed);
+    gIsLedTold = true;
+    unlockAndSettle();
+    const SInt64 wait = (SInt64)(LED + 2) * PERIOD * (SInt64)NSEC_PER_SEC / RATE;
+    dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, wait), gQueue, NULL, noticeEnd);
     return noErr;
 }
 
@@ -629,6 +837,17 @@ static bool isWanted(AudioClassID class, UInt32 qualifierSize, const void *quali
 ///                   `pid`       number
 ///                   `playing`   boolean: its sound is running, be it in or out, and be it silent or not
 ///                   `bundle`    string, may be missing
+///   OWN_CLOCK     dictionary, may be set. To set it, only `ppm` counts, and it must be there:
+///                   `ppm`       number from -500 to 500: so many millionths the card should run faster than
+///                               the clock of the Mac. It counts for ten seconds, so repeat it more often.
+///                               Reading gives the last wish, or 0 when its time is over
+///                   `now`       number: so fast it really runs at the moment, in the same unit. It gets to
+///                               `ppm` by 29 a second at most
+///                   `led`       boolean: a wish counts at the moment
+///                   `frame`     whole number: this frame of both devices ...
+///                   `time`      whole number: ... begins at this time of `mach_absolute_time`. This is the
+///                               last point of the clock, at most 342 ms old, and exact. The time stamps
+///                               that a program gets from Core Audio are smoothed
 static OSStatus own(AudioObjectPropertySelector what, Question *question) {
     enum {
         NONE = kAudioServerPlugInCustomPropertyDataTypeNone,
@@ -637,6 +856,7 @@ static OSStatus own(AudioObjectPropertySelector what, Question *question) {
     };
     static const AudioServerPlugInCustomPropertyInfo ALL[] = {
         {OWN_VERSION, STRING, NONE}, {OWN_CONFIG, PROPERTY_LIST, NONE}, {OWN_CLIENTS, PROPERTY_LIST, NONE},
+        {OWN_CLOCK, PROPERTY_LIST, NONE},
     };
     switch (what) {
         case kAudioObjectPropertyCustomPropertyInfoList:
@@ -646,6 +866,9 @@ static OSStatus own(AudioObjectPropertySelector what, Question *question) {
             question->settable = true;
             return giveThing(question, copyConfig(false));
         case OWN_CLIENTS: return giveThing(question, copyClients());
+        case OWN_CLOCK:
+            question->settable = true;
+            return giveThing(question, copyClock());
         default: return kAudioHardwareUnknownPropertyError;
     }
 }
@@ -896,7 +1119,8 @@ static OSStatus initialize(AudioServerPlugInDriverRef driver, AudioServerPlugInH
     if (mach_timebase_info(&gTimebase) != KERN_SUCCESS || gTimebase.numer == 0 || gTimebase.denom == 0) {
         return kAudioHardwareUnspecifiedError;
     }
-    gBeginning = mach_absolute_time();
+    gPeriod = periodOf(gTimebase);
+    gBeginning = ticksNow();
     gQueue = dispatch_queue_create(BUNDLE_ID, DISPATCH_QUEUE_SERIAL);
     if (!gQueue) return kAudioHardwareUnspecifiedError;
     atomic_store(&gHost, host);
@@ -1057,6 +1281,7 @@ static OSStatus setPropertyData(AudioServerPlugInDriverRef driver, AudioObjectID
 
     switch (address->mSelector) {
         case OWN_CONFIG: return configure(new.thing);
+        case OWN_CLOCK: return steer(new.thing);
         // There is one rate, and one format for each number of channels. A program may only set what is
         // already true.
         case kAudioDevicePropertyNominalSampleRate:
@@ -1126,13 +1351,6 @@ static OSStatus stopIO(AudioServerPlugInDriverRef driver, AudioObjectID object, 
     return status;
 }
 
-// `mach_absolute_time` only reads a counter of the processor. Apple just has not marked it as fit for real
-// time.
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wfunction-effects"
-static inline UInt64 ticksNow(void) CA_REALTIME_API { return mach_absolute_time(); }
-#pragma clang diagnostic pop
-
 static OSStatus getZeroTimeStamp(AudioServerPlugInDriverRef driver, AudioObjectID object,
                                  UInt32 client, Float64 *frame, UInt64 *time,
                                  UInt64 *seed) CA_REALTIME_API {
@@ -1142,11 +1360,10 @@ static OSStatus getZeroTimeStamp(AudioServerPlugInDriverRef driver, AudioObjectI
     const OSStatus status = findDevice(driver, object, &device, &state);
     if (status != noErr) return status;
     if (!frame || !time || !seed) return kAudioHardwareIllegalOperationError;
-    UInt64 number, ticks;
-    lastPoint(ticksNow() - gBeginning, gTimebase, &number, &ticks);
-    *frame = (Float64)(number * PERIOD);
-    *time = gBeginning + ticks;
-    *seed = 1;   // The clock never jumps, so there is only one time line
+    const Moment point = pointNow();
+    *frame = (Float64)(point.number * PERIOD);
+    *time = gBeginning + point.ticks;
+    *seed = 1;   // The clock may go faster or slower, but it never jumps. So there is only one time line
     return noErr;
 }
 

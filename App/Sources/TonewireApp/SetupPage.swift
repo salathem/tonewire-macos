@@ -8,11 +8,13 @@ import TonewireEngine
 struct SetupPage: View {
     @Bindable var model: AppModel
     let isFirst: Bool
-    @State private var showsMore: Bool
+    /// Only one of them at a time, so that the page never gets too high for a small screen.
+    private enum Part { case more, clock }
+    @State private var part: Part?
 
     init(model: AppModel, isFirst: Bool, showsMore: Bool = false) {
         (self.model, self.isFirst) = (model, isFirst)
-        _showsMore = State(initialValue: showsMore)
+        _part = State(initialValue: showsMore ? .more : nil)
     }
 
     var body: some View {
@@ -65,7 +67,7 @@ struct SetupPage: View {
                 if !isFirst { Toggle(Words.startsAtLogin.text, isOn: $model.startsAtLogin) }
             }
 
-            DisclosureGroup(isExpanded: $showsMore) {
+            WideDisclosure(title: Words.more.text, isExpanded: shows(.more)) {
                 VStack(alignment: .leading, spacing: 13) {
                     if !model.draft.onlyListens { address }
                     line(.delay) {
@@ -76,9 +78,12 @@ struct SetupPage: View {
                         HintText(text: Words.delayHelp.text)
                     }
                 }
-                .padding(.top, 8)
-            } label: {
-                Text(Words.more.text)
+            }
+
+            // Nobody needs it to begin with.
+            if !isFirst, model.hasClockDesk {
+                WideDisclosure(title: Words.clock.text, isExpanded: shows(.clock)) { clock }
+                    .padding(.top, -13)
             }
 
             if isFirst {
@@ -93,7 +98,7 @@ struct SetupPage: View {
                     .disabled(model.draft.setup == nil)
             }
         }
-        .padding(20)
+        .padding(Look.margin)
         .task {
             // Somebody may plug in the cable only now.
             while !Task.isCancelled {
@@ -102,7 +107,33 @@ struct SetupPage: View {
             }
         }
         // A wrong address must not hide.
-        .onChange(of: model.draft.hasWrongAddress) { if $1 { showsMore = true } }
+        .onChange(of: model.draft.hasWrongAddress) { if $1 { part = .more } }
+    }
+
+    private func shows(_ one: Part) -> Binding<Bool> {
+        Binding { part == one } set: { part = $0 ? one : nil }
+    }
+
+    private var clock: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text(Words.clockTakenFrom.text).fixedSize()
+                Picker(Words.clockTakenFrom.text, selection: $model.clockDevice) {
+                    Text(Words.clockFromNobody.text).tag(String?.none)
+                    if let gone = model.missingClockDevice {
+                        Text(Words.listenWithMissing.with(gone)).tag(model.clockDevice)
+                    }
+                    ForEach(model.clockDevices) { Text($0.name).tag(String?.some($0.id)) }
+                }
+                .labelsHidden().buttonSizing(.flexible)
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                Toggle(Words.clockGive.text, isOn: $model.givesClock)
+                // Whoever takes the computer elsewhere should know that it is off there.
+                HintText(text: (model.forgetsClock ? Words.clockForgets : .clockHere).text)
+            }
+            HintText(text: Words.clockHelp.text)
+        }
     }
 
     private var address: some View {

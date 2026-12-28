@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 The Tonewire authors
 
-/// Keeps track of sequence numbers: what is missing, what comes twice, what comes late.
+/// Keeps track of sequence numbers: what comes twice, and what comes late.
 struct SequenceLog {
     enum Finding {
         case new
-        /// Was counted as missing and has now arrived after all.
+        /// Others that belong after it were here first.
         case late
         /// Was here before, or is too old to tell.
         case stale
@@ -16,9 +16,8 @@ struct SequenceLog {
     private var seen = InlineArray<16, UInt64>(repeating: 0)
     private var highest = 0
     private var first = 0
-    private(set) var missing = 0
 
-    /// Forgets what came before. What was already counted as missing stays counted.
+    /// Forgets what came before.
     mutating func start(at number: UInt16) {
         for i in seen.indices { seen[i] = 0 }
         // Far enough above zero that older numbers are still valid indices.
@@ -40,13 +39,11 @@ struct SequenceLog {
             for i in max(highest + 1, full - Self.memory + 1)..<full {
                 seen[(i >> 6) & 15] &= ~(1 << UInt64(i & 63))
             }
-            missing += distance - 1
             highest = full
             mark(full)
             return .new
         }
         guard full >= first, distance > -Self.memory, !isMarked(full) else { return .stale }
-        missing -= 1
         mark(full)
         return .late
     }

@@ -23,22 +23,24 @@ import TonewireCore
         })
     }
 
-    /// Only one single file can send anything, and finding and receiving have nothing to do with it. This looks
-    /// into the source, because a test can only see what happens.
-    @Test func onlyOneFileCanSend() throws {
+    /// Each of these can send exactly one thing: sound and its announcements, and a network clock. Finding,
+    /// receiving and following have nothing to do with it. This looks into the source, because a test can
+    /// only see what happens.
+    @Test func onlyTheseFilesCanSend() throws {
+        let senders: Set = ["SendSocket", "NetworkClockLeader"]
         let sending = /\b(send\w*|write\w*|pwrite\w*|connect\w*|aio_write|NW\w+|CFSocket\w*|URLSession)\s*[(.]/
         let options = /\bIP_MULTICAST_(IF|TTL|LOOP)\b|\bSO_BROADCAST\b/
         let sources = try code(in: Self.tests.appending(path: "../../Sources/TonewireNet").standardizedFileURL)
         #expect(sources.count >= 15)
-        // The clock of a network least of all: whoever sends there could become its leader.
+        // Whoever only follows the clock of a network least of all: it could become its leader.
         #expect(sources["NetworkClock"] != nil && sources["ClockBoard"] != nil)
         for (name, code) in sources {
-            let canSend = name == "SendSocket"
-            #expect((code.firstMatch(of: sending) != nil) == canSend, "\(name)")
-            #expect((code.firstMatch(of: options) != nil) == canSend, "\(name)")
+            #expect((code.firstMatch(of: sending) != nil) == senders.contains(name), "\(name)")
+            #expect((code.firstMatch(of: options) != nil) == senders.contains(name), "\(name)")
             for line in code.split(separator: "\n") where line.contains("import ") {
                 let module = line.split(separator: " ").last.map(String.init) ?? ""
-                let mayAskTheSystem = module == "SystemConfiguration" && name == "SendPlace"
+                let mayAskTheSystem = module == "SystemConfiguration"
+                    && ["SendPlace", "NetworkMark"].contains(name)
                 #expect(["Darwin", "Synchronization", "TonewireCore"].contains(module) || mayAskTheSystem, "\(name)")
             }
         }
@@ -50,6 +52,9 @@ import TonewireCore
         #expect(users(of: "OutgoingStream") == ["OutgoingStream", "Transmission"])
         #expect(users(of: "Transmission") == ["Transmission", "StreamSender"])
         #expect(users(of: "StreamSender") == ["StreamSender", "Transmission"])
+        // Nobody else can write the messages of a clock, or start a leader by accident.
+        #expect(users(of: "PTPWriter") == ["NetworkClockLeader"])
+        #expect(users(of: "NetworkClockLeader") == ["NetworkClockLeader"])
         // Exactly one call, and right before it the question whether that is allowed.
         let socket = try #require(sources["SendSocket"])
         #expect(socket.matches(of: sending).count == 1 && socket.matches(of: /isAllowed/).count == 1)
@@ -58,12 +63,15 @@ import TonewireCore
     /// Tests get a sender only where it is certain that everything stays in this computer.
     @Test func testsSendOnlyOverTheLoopback() throws {
         let sender = /\b(StreamSender|SendSocket|Transmission)\(|\bopenSocket\(/
+        let leader = /\bNetworkClockLeader(\.init)?\(/
         let targets = ["TonewireNetTests", "TonewireAudioTests", "TonewireCoreTests", "TonewireTestSupport"]
         for target in targets {
             let sources = try code(in: Self.tests.appending(path: "../\(target)").standardizedFileURL)
             #expect(sources.count >= 4)
             for (name, code) in sources {
-                #expect((code.firstMatch(of: sender) != nil) == (name == "LoopbackSender"), "\(target): \(name)")
+                let (sends, leads) = (code.firstMatch(of: sender) != nil, code.firstMatch(of: leader) != nil)
+                #expect(sends == (name == "LoopbackSender"), "\(target): \(name)")
+                #expect(leads == (name == "LoopbackLeader"), "\(target): \(name)")
             }
         }
     }

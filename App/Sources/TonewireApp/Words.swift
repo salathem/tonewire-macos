@@ -18,11 +18,11 @@ enum Words: String, CaseIterable {
     case networkFailsTitle, networkFailsText, addressTakenTitle, addressTakenText
     case addressNotAllowedTitle, addressNotAllowedText
 
-    case playsOne, playsSeveral, playsNothing, playsNothingReady, chooseCard, someProgram, level
+    case playsOne, playsSeveral, playsNothing, playsNothingReady, chooseCard, someProgram
     case address, addressIs, copyDescription, copied, changeSettings, openSystemSettings
-    case changeTitle, changeText, changeButton, cancel
+    case changeTitle, changeMoment, changeSeconds, changeButton, cancel
 
-    case incomingHeadline, incomingNone, incomingLost, addStream, chooseCardAsInput
+    case incomingNone, incomingLost, addStream, chooseCardAsInput
     case inputOne, inputSeveral, removeStream, removeTitle, removeText, removeButton
     case incomingSilent, incomingChecking, incomingMissing, incomingUnreadable, incomingUnannounced
     case incomingOtherChannels, incomingOtherRate, incomingCard, incomingTooFewInputs, incomingRefused,
@@ -37,9 +37,18 @@ enum Words: String, CaseIterable {
     case interfaceNotConnected, interfaceHelp, onlyListens, onlyListensHelp, more, addressHelp, addressNew
     case addressUnusual, addressWrong, startsAtLogin, done, notSavedTitle, notSavedText, ok
 
-    case delay, delaySending, delayReceiving, delayHelp, delayIs, delayRemark, delayOf, delayChange,
-        delayLikeAll
-    case numbers, numbersHelp
+    case delay, delaySending, delayReceiving, delayHelp, delayIs, delayOf, delayLikeAll
+    case reserveIs, stalled, leftOut, tooLate, lost
+    case measured, leastReserve, stalledTitle, longestStall, leftOutTitle, refusedPackets
+    case tooLateTitle, lostTitle, incomingPlays
+    case detailsOf, detailsHint, addStreamShort, sendingIsOff, turnSendingOn, turnSendingOff
+
+    case listenWith, listenWithNothing, listenWithMissing, volume, listenHint, listenChooseFirst
+    case channelOne, hearsChannel, chooseOutput, cueMissing, cueTaken, cueFails
+    case clock, clockOwn, clockNetwork, clockFrom, clockDeviceMissing, clockDeviceFails
+    case clockListens, clockIsGiven, clockIsNotGiven
+    case clockTakenFrom, clockFromNobody, clockGive, clockHere, clockHelp, clockForgets
+    case clockNotGivenTitle, clockNotGivenText
 
     case loginTitle, loginText, loginYes, loginNo, loginApproveTitle, loginApproveText, loginFailedTitle
     case loginFailedText

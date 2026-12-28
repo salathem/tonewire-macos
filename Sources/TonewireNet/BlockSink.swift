@@ -30,13 +30,24 @@ public struct SoundBlock: ~Copyable {
     /// Without a network clock nobody can say how long the packets were underway. So this is the time as
     /// if the fastest of them had needed none.
     public let time: Int64
+    /// Which timeline of the `Receiver` it belongs to, 0 to 7. Those of one timeline follow each other without a
+    /// gap, but each one has blocks of its own. Whoever gives all streams the same one only gets 0.
+    public let timeline: Int
     private let audible: UInt8
+    private let members: UInt8
     private let receiver: Receiver
 
     init(_ block: Receiver.Block, of receiver: Receiver) {
         time = block.time
+        timeline = block.timeline
         audible = block.audible
+        members = block.members
         self.receiver = receiver
+    }
+
+    /// Whether this slot lies on its timeline. If not, the block says nothing about it.
+    public func contains(_ slot: Int) -> Bool {
+        (0..<Receiver.slots).contains(slot) && members & 1 << UInt8(slot) != 0
     }
 
     /// How many channels of this slot have sound in them. The others are silent. If there is no such slot,

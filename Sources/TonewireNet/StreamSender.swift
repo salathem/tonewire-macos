@@ -14,8 +14,8 @@ public struct OwnStream: Hashable, Sendable {
     /// L24 or L16, never anything else.
     public let format: SampleFormat
     public let channels: Int
-    /// The highest version it was ever announced with (`SendingStatus.announcement`), if somebody has stored it.
-    /// The next one is higher.
+    /// The highest version it was ever announced with (`SendingStatus.announcement`), if somebody has stored
+    /// it. The next one is higher.
     ///
     /// It usually works without: the versions count the seconds since 1900. Only if the clock of the computer
     /// was turned back between two runs, listeners would otherwise take the new description for an old one.
@@ -74,11 +74,15 @@ public final class StreamSender: Sendable {
     ///     IPMX requires. With `false` it only says that we have a clock of our own (SPEC section 4).
     ///   - clock: Follows this one whenever there is one. Start it yourself, before or after this. Several
     ///     senders may share it. `nil`: always our own clock.
+    ///   - pace: As long as there is no network clock, the streams run as fast as this, for example like a
+    ///     sound card. They are still class F: nobody else knows that clock. `nil`: like this computer.
     public convenience init(
-        interface: String, dscp: UInt8 = 34, showsHardwareAddress: Bool = true, clock: NetworkClock? = nil
+        interface: String, dscp: UInt8 = 34, showsHardwareAddress: Bool = true,
+        clock: NetworkClock? = nil, pace: (any PaceSource)? = nil
     ) {
         self.init(Transmission.Setup(
-            interface: interface, dscp: dscp, showsHardwareAddress: showsHardwareAddress, clock: clock))
+            interface: interface, dscp: dscp, showsHardwareAddress: showsHardwareAddress,
+            clock: clock, pace: pace))
     }
 
     init(_ setup: Transmission.Setup) { self.setup = setup }
@@ -103,11 +107,12 @@ public final class StreamSender: Sendable {
         }
     }
 
-    /// Fades out and withdraws the announcement. Returns at once; the source may still be called for a moment.
+    /// Fades out and withdraws the announcement. Returns at once; the source may still be called for a
+    /// moment.
     public func end(_ id: UInt64) { content.withLock { $0.transmission }?.end(id) }
 
-    /// Ends all streams. That takes about a tenth of a second. A program that quits earlier leaves its streams
-    /// in the lists of others.
+    /// Ends all streams. That takes about a tenth of a second. A program that quits earlier leaves its
+    /// streams in the lists of others.
     public func stop() {
         content.withLock { content in
             guard let transmission = content.transmission else { return }
@@ -150,22 +155,48 @@ public struct SendingStatus: Equatable, Sendable {
     /// How late a packet went out at most since the last time somebody asked, in nanoseconds. It must stay
     /// below 17 ms and should stay below 1 ms (SPEC section 6).
     public var lateness: Int64
-    /// What others were told about it last, with the version. Let the user copy its `sdp` as text, for devices
-    /// that do not find the stream by themselves (SPEC section 4). `nil`: it has not been announced yet.
+    /// What others were told about it last, with the version. Let the user copy its `sdp` as text, for
+    /// devices that do not find the stream by themselves (SPEC section 4). `nil`: it has not been announced
+    /// yet.
     public var announcement: OwnAnnouncement?
     /// Why others cannot find it, although it is being sent. `nil`: from our side everything is fine.
     public var announcementProblem: NetworkProblem?
     /// Which clock it follows.
     public var pace: SendingPace
+    /// What did not go out in time, or not at all, since the stream began.
+    public var gaps: SendingGaps
 
     public init(
         state: SendingState, lateness: Int64 = 0, announcement: OwnAnnouncement? = nil,
-        announcementProblem: NetworkProblem? = nil, pace: SendingPace = .own
+        announcementProblem: NetworkProblem? = nil, pace: SendingPace = .own,
+        gaps: SendingGaps = SendingGaps()
     ) {
         self.state = state
         self.lateness = lateness
         self.announcement = announcement
         self.announcementProblem = announcementProblem
         self.pace = pace
+        self.gaps = gaps
+    }
+}
+
+/// When this computer was too busy to send. Others may have heard it, but it was not the fault of the
+/// network.
+public struct SendingGaps: Equatable, Sendable {
+    /// How often it stood still for more than 5 ms.
+    public var stalls: Int
+    /// For how long at most, in nanoseconds. Up to 100 ms, everything goes out afterwards. Whoever listens
+    /// with a longer delay than that hears nothing of it.
+    public var longestStall: Int64
+    /// So many packets were too old and never went out.
+    public var leftOut: Int
+    /// The system had no room for so many. They never went out either.
+    public var refused: Int
+
+    public init(stalls: Int = 0, longestStall: Int64 = 0, leftOut: Int = 0, refused: Int = 0) {
+        self.stalls = stalls
+        self.longestStall = longestStall
+        self.leftOut = leftOut
+        self.refused = refused
     }
 }

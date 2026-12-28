@@ -30,7 +30,7 @@
 #pragma clang diagnostic ignored "-Wnonnull"
 
 enum { PLUGIN = 1, CARD = 0, BACK = 1, DEVICES = 2, MOST = 64, PERIOD = 16384, RING = 32768, RATE = 48000 };
-enum { VERSION = 'tver', CONFIG = 'tcfg', CLIENTS = 'tcli' };   // written like in the app
+enum { VERSION = 'tver', CONFIG = 'tcfg', CLIENTS = 'tcli', CLOCK = 'tclk' };   // written like in the app
 enum { READ = kAudioServerPlugInIOOperationReadInput, WRITE = kAudioServerPlugInIOOperationWriteMix };
 enum { G = kAudioObjectPropertyScopeGlobal };
 enum { I = kAudioObjectPropertyScopeInput, O = kAudioObjectPropertyScopeOutput };
@@ -60,8 +60,12 @@ static UInt32 gWish = 2;
     printf(__VA_ARGS__); printf("\n"); fflush(stdout); _exit(1); } } while (0)
 
 /// The driver tells, stores and asks a bit later, on its queue.
-#define WAIT(condition, ...) do { for (int round_ = 0; !(condition); round_++) { \
-    CHECK(round_ < 200000, __VA_ARGS__); usleep(100); } } while (0)
+#define WAIT(condition, ...) WAIT_FOR(30, condition, __VA_ARGS__)
+/// In seconds, and not in rounds: on a busy Mac each round can take a hundred times as long.
+#define WAIT_FOR(seconds, condition, ...) do { \
+    for (const UInt64 end_ = NOW() + (seconds) * NSEC_PER_SEC; !(condition); usleep(100)) { \
+        CHECK(NOW() < end_, __VA_ARGS__); } } while (0)
+#define NOW() clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
 
 static const char *four(UInt32 number) {
     static _Thread_local char texts[4][5];
@@ -106,7 +110,7 @@ static UInt32 below(UInt32 limit) { return (UInt32)(randomNumber() % limit); }
 
 static _Atomic UInt32 gToldDevices, gToldConfig, gToldClients, gToldActive, gStores, gRequests;
 /// Our own news come at the back as well. `settleQueue` checks that they are always the same.
-static _Atomic UInt32 gToldConfigAtBack, gToldClientsAtBack;
+static _Atomic UInt32 gToldConfigAtBack, gToldClientsAtBack, gToldClock, gToldClockAtBack;
 /// Known once the driver runs. The back never goes away, so its number never changes.
 static _Atomic AudioObjectID gBack;
 static _Thread_local bool gOnRealTimePath;
@@ -149,7 +153,8 @@ static void askBack(void) {
     AudioObjectID list[DEVICES];
     UInt32 size;
     CHECK(FETCH(PLUGIN, DEVICE_LIST, &size, list) == noErr, "Asking back");
-    if (size > 0) CFRelease(thing(CONFIG)), CFRelease(thing(CLIENTS)); // Before that there is nothing to know
+    if (size == 0) return;   // Before that there is nothing to know
+    CFRelease(thing(CONFIG)), CFRelease(thing(CLIENTS)), CFRelease(thing(CLOCK));
 }
 
 /// What the numbers mean is up to the driver. Here they only say which news belongs to what.
@@ -178,6 +183,7 @@ static OSStatus hostChanged(AudioServerPlugInHostRef host, AudioObjectID object,
             case kAudioStreamPropertyIsActive: atomic_fetch_add(&gToldActive, 1); break;
             case CONFIG: atomic_fetch_add(isBack ? &gToldConfigAtBack : &gToldConfig, 1); break;
             case CLIENTS: atomic_fetch_add(isBack ? &gToldClientsAtBack : &gToldClients, 1); break;
+            case CLOCK: atomic_fetch_add(isBack ? &gToldClockAtBack : &gToldClock, 1); break;
             default: CHECK(false, "%s", four(a.mSelector));
         }
     }
@@ -242,7 +248,7 @@ static UInt32 openRequests(void) {
 /// All news that could come without a reason.
 static UInt32 newsSoFar(void) {
     return atomic_load(&gToldDevices) + atomic_load(&gToldConfig) + atomic_load(&gToldClients)
-        + atomic_load(&gToldConfigAtBack) + atomic_load(&gToldClientsAtBack)
+        + atomic_load(&gToldConfigAtBack) + atomic_load(&gToldClientsAtBack) + atomic_load(&gToldClock)
         + atomic_load(&gStores) + atomic_load(&gRequests);
 }
 
@@ -398,6 +404,7 @@ static void settleQueue(void) {
     WAIT(atomic_load(&gToldConfig) == atomic_load(&gToldConfigAtBack),
          "A configuration is told at one place");
     WAIT(atomic_load(&gToldClients) == atomic_load(&gToldClientsAtBack), "Clients are told at one place");
+    WAIT(atomic_load(&gToldClock) == atomic_load(&gToldClockAtBack), "The clock is told at one place");
 }
 
 /// Plays the audio system that allows every change it has been asked for so far.
@@ -500,10 +507,11 @@ static const Property PROPERTIES[] = {
     {AT_PLUGIN, kAudioPlugInPropertyTranslateUIDToDevice, 1, BYTES, 4, 0, false, NULL},
 
 #define OWN(where) \
-    {where, kAudioObjectPropertyCustomPropertyInfoList, 1, LIST, 12, 3, false, NULL}, \
+    {where, kAudioObjectPropertyCustomPropertyInfoList, 1, LIST, 12, 4, false, NULL}, \
     {where, VERSION, 1, TEXT, 8, 0, false, gVersion}, \
     {where, CONFIG, 1, THING, 8, 0, true, NULL}, \
-    {where, CLIENTS, 1, THING, 8, 0, false, NULL}
+    {where, CLIENTS, 1, THING, 8, 0, false, NULL}, \
+    {where, CLOCK, 1, THING, 8, 0, true, NULL}
     OWN(AT_PLUGIN),
     OWN(AT_BACK),
 
@@ -556,7 +564,7 @@ static const Property PROPERTIES[] = {
 };
 enum { PROPERTY_COUNT = sizeof PROPERTIES / sizeof PROPERTIES[0] };
 
-/// All properties that Apple names in the headers of the SDK, and our three. test.sh writes the list anew
+/// All properties that Apple names in the headers of the SDK, and our four. test.sh writes the list anew
 /// from there.
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
@@ -565,7 +573,7 @@ static const struct { AudioObjectPropertySelector what; const char *name; } ALL[
 #define X(name) {name, #name},
 #include "properties.inc"
 #undef X
-    {VERSION, "tver"}, {CONFIG, "tcfg"}, {CLIENTS, "tcli"},
+    {VERSION, "tver"}, {CONFIG, "tcfg"}, {CLIENTS, "tcli"}, {CLOCK, "tclk"},
 };
 #pragma clang diagnostic pop
 enum { ALL_COUNT = sizeof ALL / sizeof ALL[0] };
@@ -722,10 +730,10 @@ static void properties(AudioObjectID old) {
         if (p->kind == THING) giveBack(room);
         #undef HERE
     }
-    // 12 at the driver, and 4 of them at the back too. At each of the two devices 24 in three scopes, 2 in
+    // 13 at the driver, and 5 of them at the back too. At each of the two devices 24 in three scopes, 2 in
     // two, and the names of channel 1 and of the last one in two. 13 at each of the four streams. If there is
     // only one channel, it is asked for twice.
-    CHECK(there == 12 + 4 + 2 * (24 * 3 + 2 * 2 + 2 * 2) + 4 * 13, "There are %d properties", there);
+    CHECK(there == 13 + 5 + 2 * (24 * 3 + 2 * 2 + 2 * 2) + 4 * 13, "There are %d properties", there);
     printf("ok: %d properties, %d questions with %u channels. %d are there, all others are refused in the "
            "right way\n",
            ALL_COUNT, OBJECTS * ALL_COUNT * 49, K, there);
@@ -775,8 +783,9 @@ static void values(void) {
     }
     CHECK(get(PLUGIN, translate, 3, uids, 4, &size, room) == WRONG_SIZE, "The qualifier is too small");
     CHECK(get(PLUGIN, translate, 8, NULL, 4, &size, room) == WRONG_SIZE, "No qualifier");
-    // Our three properties, the way the audio system must know them to pass the values on.
-    const UInt32 own[3][3] = {{VERSION, 'cfst', 0}, {CONFIG, 'plst', 0}, {CLIENTS, 'plst', 0}};
+    // Our four properties, the way the audio system must know them to pass the values on.
+    const UInt32 own[4][3] = {
+        {VERSION, 'cfst', 0}, {CONFIG, 'plst', 0}, {CLIENTS, 'plst', 0}, {CLOCK, 'plst', 0}};
     const AudioObjectPropertyAddress custom = ADDRESS(kAudioObjectPropertyCustomPropertyInfoList);
     for (int i = 0; i < 2; i++) {
         const AudioObjectID place = i ? THE_BACK.object : (AudioObjectID)PLUGIN;
@@ -1205,17 +1214,18 @@ static void clocks(void) {
     const Moment first = momentOf(BACK);
     Moment last = first;
     int new = 0;
-    for (int i = 0; i < 240; i++) {
+    for (int i = 0; i < 100 || new < 3; i++) {
+        CHECK(i < 100000, "There are no new points");
         const UInt64 before = mach_absolute_time();
         const Moment p = momentOf(BACK), card = momentOf(CARD), again = momentOf(BACK);
         const UInt64 after = mach_absolute_time();
-        CHECK(fmod(p.frame, PERIOD) == 0 && p.seed == first.seed && p.seed == card.seed, "Moment at %f",
+        CHECK(fmod(p.frame, PERIOD) == 0 && p.seed == first.seed && p.seed == card.seed, "Point at %f",
               p.frame);
         CHECK(p.time <= after, "The point is in the future");
         CHECK((double)(before - p.time) < PERIOD * ticksPerFrame + 1 || p.time > before,
               "Not the last point");
-        CHECK(p.frame == last.frame ? p.time == last.time : p.frame == last.frame + PERIOD,
-              "A point is missing");
+        // On a busy Mac several can pass in between. That each is on the line is checked right below.
+        CHECK(p.frame == last.frame ? p.time == last.time : p.frame > last.frame, "The clock goes back");
         const double error = (double)(p.time - first.time) - (p.frame - first.frame) * ticksPerFrame;
         CHECK(fabs(error) <= 1, "The points are not on one line");
         CHECK((card.frame == p.frame && card.time == p.time)
@@ -1225,9 +1235,165 @@ static void clocks(void) {
         last = p;
         usleep(5000);
     }
-    CHECK(new >= 2, "Only %d new points", new);
     CHECK(CALL(GetZeroTimeStamp, THE_CARD.object, 1, NULL, NULL, NULL) != noErr, "No room for the time");
-    printf("ok: the clock with the real counter, %d points on one line, the same at card and back\n", new);
+    printf("ok: the clock with the real counter: its points are on one line, the same at card and back\n");
+}
+
+/// What `tclk` says at one of the two places.
+typedef struct { bool led; Float64 ppm, now; SInt64 frame, time; } Clock;
+static Clock clockAt(AudioObjectID place) {
+    CFDictionaryRef value = thingAt(place, CLOCK);
+    Clock clock;
+    const CFTypeRef led = CFDictionaryGetValue(value, CFSTR("led"));
+    const struct { CFStringRef key; CFNumberType type; void *into;
+    } numbers[] = {{CFSTR("ppm"), kCFNumberFloat64Type, &clock.ppm},
+                   {CFSTR("now"), kCFNumberFloat64Type, &clock.now},
+                   {CFSTR("frame"), kCFNumberSInt64Type, &clock.frame},
+                   {CFSTR("time"), kCFNumberSInt64Type, &clock.time}};
+    CHECK(CFDictionaryGetCount(value) == 5 && (led == kCFBooleanTrue || led == kCFBooleanFalse), "The clock");
+    for (int i = 0; i < 4; i++) {
+        const CFTypeRef number = CFDictionaryGetValue(value, numbers[i].key);
+        CHECK(number && CFGetTypeID(number) == CFNumberGetTypeID()
+              && CFNumberGetValue(number, numbers[i].type, numbers[i].into), "Number %d of the clock", i);
+    }
+    clock.led = led == kCFBooleanTrue;
+    CFRelease(value);
+    return clock;
+}
+static OSStatus setClock(AudioObjectID place, CFTypeRef value) {
+    return CALL(SetPropertyData, place, 0, &ADDRESS(CLOCK), 0, NULL, sizeof value, &value);
+}
+static CFDictionaryRef newSpeed(CFTypeRef number) {
+    CFMutableDictionaryRef clock = newDictionary();
+    if (number) CFDictionarySetValue(clock, CFSTR("ppm"), number);
+    return clock;
+}
+static void lead(Float64 ppm) {
+    CFNumberRef number = CFNumberCreate(NULL, kCFNumberFloat64Type, &ppm);
+    CFDictionaryRef clock = newSpeed(number);
+    CHECK(setClock(eitherPlace(), clock) == noErr, "Leading at %f", ppm);
+    CFRelease(number), CFRelease(clock);
+}
+
+/// What the interface says about a wish, once more on its own.
+static bool isSpeed(CFTypeRef value, Float64 *ppm) {
+    if (!value || CFGetTypeID(value) != CFDictionaryGetTypeID()) return false;
+    const CFTypeRef number = CFDictionaryGetValue(value, CFSTR("ppm"));
+    if (!number || CFGetTypeID(number) != CFNumberGetTypeID()) return false;
+    CFNumberGetValue(number, kCFNumberFloat64Type, ppm);
+    return *ppm >= -500 && *ppm <= 500;
+}
+static void refusesClock(CFTypeRef value, const char *what) {
+    for (int i = 0; i < 2; i++) {
+        const AudioObjectID place = i ? THE_BACK.object : (AudioObjectID)PLUGIN;
+        CHECK(setClock(place, value) == ILLEGAL, "%s counts as a speed at %u", what, place);
+        const Clock clock = clockAt(place);
+        CHECK(!clock.led && clock.ppm == 0 && clock.now == 0, "%s changes the clock", what);
+    }
+}
+
+static CFTypeRef newNonsense(int depth);
+/// With the real counter of the Mac: somebody leads the clock for a few seconds and then stops, as if it had
+/// crashed. inside.c does that for hours in artificial time.
+static void ledClock(void) {
+    const Float64 wrong[] = {500.001, -500.001, NAN, INFINITY, -INFINITY, 1e300};
+    const SInt64 whole[] = {501, INT64_MAX, INT64_MIN};
+    for (int i = 0; i < 9; i++) {
+        CFNumberRef number = i < 6 ? CFNumberCreate(NULL, kCFNumberFloat64Type, &wrong[i])
+                                   : CFNumberCreate(NULL, kCFNumberSInt64Type, &whole[i - 6]);
+        CFDictionaryRef clock = newSpeed(number);
+        refusesClock(clock, "Too much");
+        CFRelease(number), CFRelease(clock);
+    }
+    const CFTypeRef nonsense[] = {NULL, CFSTR("10"), kCFBooleanTrue, kCFNull};
+    for (int i = 0; i < 4; i++) {
+        CFDictionaryRef clock = newSpeed(nonsense[i]);
+        refusesClock(clock, "Nonsense in the dictionary"), refusesClock(nonsense[i], "Nonsense");
+        CFRelease(clock);
+    }
+    const AudioObjectPropertyAddress a = ADDRESS(CLOCK);
+    CFDictionaryRef empty = newDictionary();
+    CHECK(CALL(SetPropertyData, PLUGIN, 0, &a, 0, NULL, 4, &empty) == WRONG_SIZE
+              && CALL(SetPropertyData, PLUGIN, 0, &a, 0, NULL, 8, NULL) == ILLEGAL
+              && CALL(SetPropertyData, THE_CARD.object, 0, &a, 0, NULL, 8, &empty) == UNKNOWN,
+          "Set in a wrong way");
+    CFRelease(empty);
+
+    mach_timebase_info_data_t timebase;
+    mach_timebase_info(&timebase);
+    const double second = 1e9 * timebase.denom / timebase.numer, period = second / RATE * PERIOD;
+    settleQueue();
+    const UInt32 told = atomic_load(&gToldClock);
+    const UInt64 begin = mach_absolute_time();
+    const Float64 speed = 60, led = SLOW ? 2.5 : 4;   // in seconds
+    // `named`: how fast it says that it runs since the point `namedAt`. `before`: how fast it ran before
+    // `last`, over `beforeThat` points.
+    Float64 fastest = 0, before = 0, beforeThat = 1, named = 0, namedAt = -1, wished = -1;
+    Moment last = momentOf(BACK);
+    int points = 0;
+    bool wasLed = true;
+    for (Float64 passed = 0; passed < led || (!SLOW && (wasLed || before > 0.5)); usleep(3000)) {
+        passed = (Float64)(mach_absolute_time() - begin) / second;
+        CHECK(passed < 60, "The clock never goes back to the one of the Mac");
+        // Every second once more, like the app does it. Afterwards nobody does.
+        if (passed < led && floor(passed) > wished) lead(speed), wished = floor(passed);
+        const Moment p = momentOf(BACK), card = momentOf(CARD), again = momentOf(BACK);
+        const Clock clock = clockAt(eitherPlace());
+        CHECK((card.frame == p.frame && card.time == p.time)
+                  || (card.frame == again.frame && card.time == again.time),
+              "The card runs differently than the back");
+        CHECK(p.seed == last.seed && p.time <= mach_absolute_time(), "Another time line, or the future");
+        if (clock.frame == (SInt64)p.frame) CHECK(clock.time == (SInt64)p.time, "`tclk` names another time");
+        if (p.frame != last.frame) {
+            // From one point to the next: exactly one period, and hardly faster or slower than the one
+            // before. If this Mac was so busy that some have passed meanwhile, that is so for all of them.
+            const Float64 n = (p.frame - last.frame) / PERIOD, is = (Float64)(p.time - last.time);
+            const Float64 seen = (n * period / is - 1) * 1e6, noise = 2 / period * 1e6;
+            CHECK(n == floor(n) && n > 0, "A point at %f", p.frame);
+            CHECK(fabs(seen - before) <= 10 * (n + beforeThat) / 2 + noise,
+                  "From %f to %f millionths at once", before, seen);
+            CHECK(seen <= speed + noise && seen >= -noise, "It runs at %f", seen);
+            if (n == 1 && namedAt == last.frame) {
+                CHECK(fabs(seen - named) <= noise, "It says %f and runs at %f", named, seen);
+                points++;
+            }
+            last = p, before = seen, beforeThat = n;
+            fastest = fmax(fastest, seen);
+        } else CHECK(p.time == last.time, "The same point has another time");
+        named = clock.now, namedAt = (Float64)clock.frame;
+        CHECK(clock.ppm == (clock.led ? speed : 0), "The wish is %f", clock.ppm);
+        if (wasLed && !clock.led) {
+            CHECK(passed - wished > 9.8 && passed - wished < 13, "Ended after %f s", passed - wished);
+        }
+        CHECK(wasLed || !clock.led, "Led again, although nobody wishes anything");
+        wasLed = clock.led;
+    }
+    CHECK(points >= 3, "Hardly any point was looked at, so this says nothing");
+    if (!SLOW) {
+        CHECK(fabs(fastest - speed) < 1, "It never got faster than %f", fastest);
+        // Once that somebody leads, and once that nobody does any more. A repeated wish is no news.
+        WAIT(atomic_load(&gToldClock) >= told + 2, "It is not told that the wish has ended");
+        settleQueue();
+        CHECK(atomic_load(&gToldClock) == told + 2, "Told %u times", atomic_load(&gToldClock) - told);
+    } else WAIT(atomic_load(&gToldClock) > told, "It is not told that somebody leads");
+
+    // Anything at random: what is wrong changes nothing, and what is right counts at both places.
+    int good = 0;
+    const int rounds = ONLY_THREADS ? 1000 : 10000;
+    for (int round = 0; round < rounds; round++) {
+        CFTypeRef value = below(3) ? newNonsense(2) : newSpeed(newNonsense(0));
+        Float64 ppm = 0;
+        const Clock old = clockAt(PLUGIN);
+        const bool isGood = isSpeed(value, &ppm);
+        CHECK(setClock(eitherPlace(), value) == (isGood ? noErr : ILLEGAL), "Round %d", round);
+        const Clock new = clockAt(THE_BACK.object);
+        CHECK(new.ppm == (isGood ? ppm : old.ppm) || (!isGood && !new.led), "Round %d: %f", round, new.ppm);
+        good += isGood;
+        CFRelease(value);
+    }
+    CHECK(good > rounds / 50, "Only %d good ones", good);
+    printf("ok: the clock follows somebody: %d points without a gap, up to %.0f millionths faster%s. "
+           "%d random wishes, %d good\n", points, fastest, SLOW ? "" : ", and back by itself", rounds, good);
 }
 
 /// There is one rate and one format. A program may only set what is already true. Everything else is refused,
@@ -1458,8 +1624,8 @@ static CFTypeRef newNonsense(int depth) {
         }
         default: {
             CFMutableDictionaryRef dictionary = newDictionary();
-            const CFStringRef keys[] = {CFSTR("name"), CFSTR("channels"), CFSTR("else")};
-            for (int k = 0; k < 3; k++) if (below(3)) put(dictionary, keys[k], newNonsense(depth - 1));
+            const CFStringRef keys[] = {CFSTR("name"), CFSTR("channels"), CFSTR("ppm"), CFSTR("else")};
+            for (int k = 0; k < 4; k++) if (below(3)) put(dictionary, keys[k], newNonsense(depth - 1));
             return dictionary;
         }
     }
@@ -1954,11 +2120,11 @@ static void randomRequests(UInt32 rounds) {
             case 6: {
                 UInt8 *value = malloc(size ? size : 1);
                 for (UInt32 i = 0; i < size; i++) value[i] = (UInt8)randomNumber();
-                // The configuration is a pointer. The audio system never passes on an invented one, but all
-                // real nonsense behind it. Nothing valid is in here, otherwise everything would change in the
-                // middle.
+                // The configuration and the clock are pointers. The audio system never passes on an invented
+                // one, but all real nonsense behind it. Nothing valid is in here, otherwise everything would
+                // change in the middle.
                 CFTypeRef one = NULL;
-                if (a.mSelector == CONFIG && size >= 8) {
+                if ((a.mSelector == CONFIG || a.mSelector == CLOCK) && size >= 8) {
                     char name[260];
                     UInt32 channels;
                     do {
@@ -1968,7 +2134,7 @@ static void randomRequests(UInt32 rounds) {
                     memcpy(value, &one, 8);
                 }
                 const Float64 rate = below(2) ? 44100 : 48000;
-                if (a.mSelector != CONFIG && size >= 8 && below(2)) memcpy(value, &rate, 8);
+                if (!one && size >= 8 && below(2)) memcpy(value, &rate, 8);
                 const UInt32 told = below(2) && p && p->size <= size ? p->size : size;
                 status = (*T)->SetPropertyData(driver, object, 0, address, qSize, q, told, value);
                 free(value);
@@ -2275,6 +2441,7 @@ static void *wisher(void *number) {
         if (isRenamed) snprintf(gName, sizeof gName, "Name %u of %u", below(1000), who);
         gWish = below(3) ? 1 + below(MOST) : TRICKY[below(TRICKY_COUNT)];
         send(isRenamed || below(2) ? gName : NULL, gWish);
+        if (below(3) == 0) lead((Float64)below(1001) - 500);
         pthread_mutex_unlock(&gWishBolt);
         do usleep(below(600)); while (openRequests() > 10);
     }
@@ -2326,7 +2493,7 @@ static void underWay(void) {
     for (intptr_t i = 0; i < 3; i++) pthread_create(&wishes[i], NULL, wisher, (void *)i);
     pthread_create(&wishes[3], NULL, liveAsker, NULL);
     const UInt32 target = ONLY_THREADS ? 300 : SLOW ? 800 : 3000, names = gGap > 0.1 ? 2 : target / 10;
-    WAIT(atomic_load(&gRebuilt) - rebuilt >= target && atomic_load(&gReturned) - returned >= names,
+    WAIT_FOR(600, atomic_load(&gRebuilt) - rebuilt >= target && atomic_load(&gReturned) - returned >= names,
          "Hardly any change");
     atomic_store(&gWishesOff, true);
     for (int i = 0; i < 4; i++) pthread_join(wishes[i], NULL);
@@ -2348,9 +2515,9 @@ static void underWay(void) {
     WAIT(openRequests() == 0, "Requests are left over");
     const SInt64 then = atomic_load(&gWritten) + 2 * RING;
     #define ALL_READ(frame) (atomic_load(&gReaderAt[0]) > (frame) && atomic_load(&gReaderAt[1]) > (frame))
-    WAIT(ALL_READ(then), "After all changes nothing goes on");
+    WAIT_FOR(300, ALL_READ(then), "After all changes nothing goes on");
     const UInt64 good[DEVICES] = {atomic_load(&gGoodFrames[0]), atomic_load(&gGoodFrames[1])};
-    WAIT(ALL_READ(then + 2 * RING), "After all changes nothing goes on");
+    WAIT_FOR(300, ALL_READ(then + 2 * RING), "After all changes nothing goes on");
     for (int d = 0; d < DEVICES; d++) {
         CHECK(atomic_load(&gGoodFrames[d]) - good[d] >= RING, "After all changes it is silent at device %d",
               d);
@@ -2460,6 +2627,7 @@ int main(int count, char **words) {
     clients();
     rateAndFormat();
     clocks();
+    ledClock();
     changeWhilePlaying();
     if (!ONLY_THREADS) { allNumbers(); oldBuffers(); }
     for (int n = 0; n < TRICKY_COUNT; n++) {

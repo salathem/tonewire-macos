@@ -17,6 +17,7 @@ import TonewireTestSupport
         let folder = TestFolder()
         let card = PretendedCard()
         let network: LoopbackNetwork
+        let clocks: any EngineClocks
         let thread: CardThread
         private(set) var engine: Engine
 
@@ -24,7 +25,7 @@ import TonewireTestSupport
         /// so many channels.
         init(
             _ network: LoopbackNetwork, _ name: String, group: Int?, channels: Int, most: Int? = nil,
-            playing sound: CardThread.Sound? = nil,
+            clocks: any EngineClocks = NoClocks(), playing sound: CardThread.Sound? = nil,
             expecting: @escaping @Sendable (Int) -> Float = { Float(CardThread.value($0)) }
         ) throws {
             var setup = Setup.test(
@@ -35,8 +36,8 @@ import TonewireTestSupport
             try folder.store.save(setup)
             card.change { $0.driver = CardState.Driver(name: name, channels: channels) }
             thread = CardThread(card, channels: most ?? channels, playing: sound, expecting: expecting)
-            engine = Engine(folder.store, network.parts(card))
-            self.network = network
+            engine = Engine(folder.store, network.parts(card, clocks))
+            (self.network, self.clocks) = (network, clocks)
             engine.start()
         }
 
@@ -50,7 +51,7 @@ import TonewireTestSupport
 
         /// Like after a restart of the computer: everything it knows is in its files.
         func startAgain() {
-            engine = Engine(folder.store, network.parts(card))
+            engine = Engine(folder.store, network.parts(card, clocks))
             engine.start()
         }
 
@@ -107,6 +108,59 @@ import TonewireTestSupport
         #expect(until { listener.states == [.playing] && listener.thread.isRight(for: 0.1) })
         usleep(600_000)
         #expect(listener.engine.report.incoming[0].leastReserve ?? 0 > 0)
+    }
+
+    @Test("The one who listens gets other channels: how long that really takes") func listenerChanges() throws
+    {
+        let network = LoopbackNetwork()
+        network.startClock()
+        let listener = try Computer(network, "Here", group: nil, channels: 2, most: 8)
+        let talker = try Computer(network, "There", group: 1, channels: 2)
+        defer {
+            [listener, talker].forEach { $0.end() }
+            network.close()
+        }
+        try listener.choose(["There"])
+        let expected = [Float(CardThread.value(0)), Float(CardThread.value(1))]
+        #expect(until { zip(listener.thread.inputs(2), expected).allSatisfy { abs($0 - $1) < 1e-4 } })
+        try listener.change(channels: 8)
+        let began = HostClock.now
+        #expect(until { listener.thread.inputs(2) == [0, 0] })
+        #expect(until { zip(listener.thread.inputs(2), expected).allSatisfy { abs($0 - $1) < 1e-4 } })
+        let seconds = Double(HostClock.now - began) / 1e9
+        print("Other channels while it only listens: \(seconds.text(1)) s")
+        #expect(seconds > 1 && seconds < 2.5 && Interruption.receiving == .moment)
+    }
+
+    @Test("Another program has the ports of the clock for itself alone: what comes in plays all the same")
+    func clockPortsTaken() throws {
+        let network = LoopbackNetwork()
+        let taken = network.takeClockPorts()
+        var isTaken = true
+        func giveBack() {
+            if isTaken { taken.forEach { close($0) } }
+            isTaken = false
+        }
+        let clocks = network.clocks()
+        let listener = try Computer(network, "Here", group: nil, channels: 2, clocks: clocks)
+        let talker = try Computer(network, "There", group: 1, channels: 2)
+        network.startClock()
+        defer {
+            [listener, talker].forEach { $0.end() }
+            giveBack()
+            network.close()
+        }
+        try listener.choose(["There"])
+        #expect(until { listener.states == [.playing] && listener.thread.isRight(for: 0.1) })
+        usleep(500_000)
+        #expect(listener.thread.isRight(for: 3), "\(listener.thread.inputs(2))")
+        let report = listener.engine.report
+        #expect(report.light == .green && report.incoming[0].lost == 0, "\(report)")
+        #expect(clocks.status == ClockStatus() && clocks.lead(at: HostClock.now) == nil)
+        // As soon as the ports are free, everybody follows the clock. The one who sends begins anew for that.
+        giveBack()
+        #expect(until { clocks.status.source == .network && talker.engine.report.light == .green })
+        #expect(until { listener.thread.isRight(for: 1) } && listener.engine.report.light == .green)
     }
 
     @Test("Three devices. The one in the middle goes and comes back, and then begins again somewhere else")
@@ -297,6 +351,27 @@ import TonewireTestSupport
     }
 
     /// `false`: something was more than 0.6 ms away from what somebody has chosen, or the engine says so.
+    /// How often sound was missing so far, on both sides.
+    private static func gaps(_ talker: Computer, _ listener: Computer) -> Int? {
+        // There is only one stream, so it lies on the first timeline.
+        let sides = [
+            talker.card.now.toNetwork?.status, listener.card.now.fromNetwork?.shared(0).status,
+        ].compactMap(\.self)
+        // Without both of them nobody could say that there was none.
+        guard sides.count == 2, sides.allSatisfy(\.isPlaying) else { return nil }
+        return sides[0].dropouts + sides[1].dropouts
+    }
+
+    /// What both say about their delay, in milliseconds.
+    private static func said(_ talker: Computer, _ listener: Computer) -> [Double] {
+        [talker.engine.report.outgoingDelay, listener.engine.report.incoming[0].delay]
+            .map { Double($0 ?? 0) / 1e6 }
+    }
+
+    private static func isAbout(_ sending: Int, _ receiving: Int, _ delays: [Double]) -> Bool {
+        abs(delays[0] - Double(sending)) < 0.6 && abs(delays[1] - Double(receiving)) < 0.6
+    }
+
     private func measure(
         _ sending: Int, _ receiving: Int, _ talker: Computer, _ listener: Computer, _ packets: Listener
     ) -> Bool {
@@ -307,20 +382,19 @@ import TonewireTestSupport
         // From the one card to the other one. The packet is in both numbers, but only once here.
         let heard = Self.lateness(listener.thread.takeSteps(), about: sending - 1 + receiving)
         let received = heard - (sent - 1)
-        let line = listener.engine.report.incoming[0]
-        let said = [talker.engine.report.outgoingDelay, line.delay, line.leastReserve]
-            .map { Double($0 ?? 0) / 1e6 }
+        let said = Self.said(talker, listener)
+        let reserve = Double(listener.engine.report.incoming[0].leastReserve ?? 0) / 1e6
         let blocks = [talker.card.now.frames[.toNetwork], listener.card.now.frames[.fromNetwork]]
             .map { $0 ?? 0 }
         print("""
             Delay \(sending) and \(receiving) ms: sent \(sent.text(2)) (says \(said[0].text(2))), \
-            received \(received.text(2)) (says \(said[1].text(2))), smallest reserve \(said[2].text(2)), \
+            received \(received.text(2)) (says \(said[1].text(2))), smallest reserve \(reserve.text(2)), \
             blocks of \(blocks)
             """)
         // What was left with a shorter delay before that does not count any more.
-        let hasNewReserve = said[2] > (receiving < 50 ? 0 : Double(receiving) - 20)
-        return hasNewReserve && [sent, said[0]].allSatisfy { abs($0 - Double(sending)) < 0.6 }
-            && [received, said[1]].allSatisfy { abs($0 - Double(receiving)) < 0.6 }
+        let hasNewReserve = reserve > (receiving < 50 ? 0 : Double(receiving) - 20)
+        return hasNewReserve && Self.isAbout(sending, receiving, said)
+            && Self.isAbout(sending, receiving, [sent, received])
     }
 
     @Test("The delay that somebody chooses is the one that is heard, in both directions", .isInTime)
@@ -340,15 +414,33 @@ import TonewireTestSupport
         for (sending, receiving) in [
             (10, 10), (3, 10), (5, 10), (50, 10), (10, 3), (10, 5), (10, 50), (3, 3), (100, 500),
         ] {
-            var isRight = false
             // This computer also does other things. If that leaves a gap, it takes a little more by itself,
-            // and a new choice begins from the start.
-            for _ in 0..<4 where !isRight {
+            // and what was measured before and after is not the same. And if the card was late before it has
+            // begun, it begins with more, and says so. So only a try without any of that counts, and that one
+            // has to be right at once. A new choice begins from the start.
+            var (isRight, settling, measuring, larger, tries) = (nil as Bool?, 0, 0, 0, 0)
+            while isRight == nil, tries < 10 {
+                tries += 1
                 try choose(20, 20, talker, listener)
+                let first = Self.gaps(talker, listener)
                 try choose(sending, receiving, talker, listener)
-                isRight = measure(sending, receiving, talker, listener, packets)
+                let second = Self.gaps(talker, listener)
+                let result = measure(sending, receiving, talker, listener, packets)
+                // `nil`: right now nothing is playing at all, so there is a gap at this very moment.
+                guard let first, let second, let third = Self.gaps(talker, listener) else {
+                    measuring += 1
+                    continue
+                }
+                (settling, measuring) = (settling + second - first, measuring + third - second)
+                let said = Self.said(talker, listener)
+                let isLarger = said[0] > Double(sending) + 0.6 || said[1] > Double(receiving) + 0.6
+                if third == first, isLarger { larger += 1 }
+                if third == first, !isLarger { isRight = result }
             }
-            #expect(isRight, "\(sending) and \(receiving) ms")
+            let gaps = "\(settling) gaps before and \(measuring) while it was measured"
+            let what = "\(tries) tries, \(gaps), \(larger) times with more than was chosen"
+            print("Delay \(sending) and \(receiving) ms: \(what)")
+            #expect(isRight == true, "\(sending) and \(receiving) ms: \(what)")
         }
         // All the time the stream went on without a gap.
         #expect(listener.engine.report.incoming[0].lost == 0)

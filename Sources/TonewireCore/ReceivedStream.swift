@@ -32,6 +32,13 @@ struct ReceivedStream {
 
     // MARK: The talker
 
+    /// Which timeline of the receiver it lies on.
+    private(set) var timeline = 0
+    /// So often it had to start over because it drifted away from the others there.
+    var drifts = 0
+    /// So far it was away from the zero of its timeline after the last packet, in nanoseconds.
+    var distance: Int64 = 0
+
     /// We know what it sends, and it fits.
     var isAccepted = false
     /// As long as it is not accepted: what we have found out so far.
@@ -77,7 +84,10 @@ struct ReceivedStream {
     /// The furthest packet came this much later than the most punctual ones.
     private(set) var lateness: Int64 = 0
     private var lastSound: Int64 = 0
+    /// In packets of its length: what never came.
+    private var lost = 0
     private var late = 0
+    private var hasBeenInTime = false
     private var peak: Float = 0
     /// How often it was away for a second or longer and came back, and for how long the last time.
     private(set) var outages = 0
@@ -125,7 +135,8 @@ struct ReceivedStream {
     /// Forgets who sends. What is already here still plays to its end.
     mutating func startOver(expecting new: ExpectedStream?) {
         if new != expected {
-            (lastAnything, hasPlayed, unusable, late, peak) = (nil, false, 0, 0, 0)
+            (lastAnything, hasPlayed, unusable, lost, late, peak) = (nil, false, 0, 0, 0, 0)
+            drifts = 0
             (lastArrival, outages, lastOutage) = (Self.never, 0, 0)
             log = SequenceLog()
         }
@@ -190,7 +201,8 @@ struct ReceivedStream {
         isAccepted = true
         missingSince = nil
         hasPlayed = true
-        (measured, bytesPerFrame) = (nil, nil)
+        (measured, bytesPerFrame, hasBeenInTime) = (nil, nil, false)
+        distance = 0
         goSilent(at: position)
     }
 
@@ -239,12 +251,23 @@ struct ReceivedStream {
     mutating func take(
         _ packet: RTPPacket, _ raw: UnsafeRawBufferPointer, at frame: Int64, position: Int64, _ arrival: Int64
     ) {
-        if lastArrival != Self.never, arrival - lastArrival >= FrameTime.second {
+        let wasAway = lastArrival != Self.never && arrival - lastArrival >= FrameTime.second
+        if wasAway {
             outages += 1
             lastOutage = arrival - lastArrival
         }
+        // The others have gone on without it.
+        if arrival - lastArrival >= Self.quietAfter { hasBeenInTime = false }
         lastArrival = max(lastArrival, arrival)
-        guard log.take(packet.sequenceNumber) != .stale else { return }
+        switch log.take(packet.sequenceNumber) {
+        case .stale: return
+        case .late: lost = max(0, lost - 1)
+        case .new:
+            // By the timestamp and not by the number: a talker that has left out sound counts its packets on as if
+            // nothing had happened. And if only the number jumps, nothing is missing. After a real pause nothing was
+            // lost one by one, see `outages`.
+            if !wasAway, frame > end { lost += Int((frame - end + Int64(frames) - 1) / Int64(frames)) }
+        }
         let here = arrival - FrameTime.duration(ofFrames: frame + Int64(frames))
         punctual.take(here, at: arrival)
         if frame + Int64(frames) > end {
@@ -252,8 +275,9 @@ struct ReceivedStream {
             nextTimestamp = packet.timestamp &+ UInt32(frames)
             lateness = max(0, here - (punctual.value ?? here))
         }
-        // It did not play at all before `playsFrom`.
-        if frame < position, frame >= playsFrom { late += 1 }
+        // It did not play at all before `playsFrom`. And whoever comes to others that already play, or comes back to
+        // them, first has to find his place.
+        if frame >= position { hasBeenInTime = true } else if hasBeenInTime, frame >= playsFrom { late += 1 }
         // After a jump its packets may have other frames and channels than before. L24 with four channels
         // and 16 frames is as long as L16 with two and 48. So L16 waits for the next packet.
         guard !format.isL16 || jumps == 0 else { return }
@@ -287,8 +311,10 @@ struct ReceivedStream {
         peak = max(peak, Float(highestHeard) / 8_388_608)
     }
 
-    /// Did anything come in the last 20 ms?
-    func isRunning(at now: Int64) -> Bool { isAccepted && now - lastArrival < Self.quietAfter }
+    /// Did anything come in the last 20 ms, or for as long as the others wait?
+    func isRunning(at now: Int64, patience: Int64 = 0) -> Bool {
+        isAccepted && now - lastArrival < max(Self.quietAfter, patience)
+    }
 
     func has(_ start: Int64, count: Int) -> Bool {
         for i in start..<start + Int64(count) where frameNumbers[Int(i & Self.mask)] != i { return false }
@@ -302,6 +328,13 @@ struct ReceivedStream {
         let length = Int64(frames)
         let border = end + (missing > 0 ? (missing + length - 1) / length : missing / length) * length
         return (punctual.value ?? 0) + FrameTime.duration(ofFrames: border)
+    }
+
+    /// Its frames have other numbers from now on. So nothing that lies here may be taken for one of them.
+    mutating func move(to timeline: Int, at frame: Int64) {
+        self.timeline = timeline
+        frameNumbers.update(repeating: -1, count: Self.capacity)
+        goSilent(at: frame)
     }
 
     /// It goes on at another position, and before that was silence.
@@ -378,9 +411,9 @@ struct ReceivedStream {
     func status(at now: Int64) -> StreamStatus {
         let isUnannounced = isAccepted && expected?.isUnannounced(payloadType) == true
         return StreamStatus(
-            state: state(at: now), lost: log.missing, late: late, hasOwnTime: isAccepted && offset != 0,
+            state: state(at: now), lost: lost, late: late, hasOwnTime: isAccepted && offset != 0,
             unannouncedPayloadType: isUnannounced ? payloadType : nil,
-            bytesPerFrame: lastAnything.map { now - $0 < FrameTime.second } == true ? bytesPerFrame : nil)
+            drifts: drifts, bytesPerFrame: lastAnything.map { now - $0 < FrameTime.second } == true ? bytesPerFrame : nil)
     }
 
     private func state(at now: Int64) -> StreamState {

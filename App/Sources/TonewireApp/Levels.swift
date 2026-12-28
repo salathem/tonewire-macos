@@ -4,116 +4,142 @@
 import AppKit
 import SwiftUI
 
-/// What the bars show, from 0 to 1, and who draws them.
+/// The two halves of the window. They are built exactly alike.
+enum Side: CaseIterable { case sending, receiving }
+
+/// What the levels show, from 0 to 1 by channel, and who draws them.
 ///
-/// It is not part of what SwiftUI watches, on purpose: the bars move 15 times per second, and SwiftUI would
+/// It is not part of what SwiftUI watches, on purpose: the levels move 15 times per second, and SwiftUI would
 /// look through the whole window every time. This way only what has really moved is drawn anew.
 final class LevelBoard {
-    enum Place: Hashable {
-        /// What programs play.
-        case outgoing
-        /// The stream in this slot.
-        case incoming(Int)
-    }
-
-    private(set) var bars: [Place: [Double]] = [:]
+    private(set) var levels: [Side: [Double]] = [:]
     private let views = NSHashTable<LevelView>.weakObjects()
 
-    func show(_ new: [Place: [Double]]) {
-        bars = new
-        for view in views.allObjects { view.show(new[view.place] ?? []) }
+    func show(_ new: [Side: [Double]]) {
+        levels = new
+        for view in views.allObjects { view.show(new[view.side] ?? []) }
     }
 
     fileprivate func add(_ view: LevelView) {
         views.add(view)
-        view.show(bars[view.place] ?? [])
+        view.show(levels[view.side] ?? [])
     }
 }
 
-/// Bars from -60 dB to full level. They only need the time to draw a few rectangles.
+/// The levels of one row of channels, from -60 dB to full level.
+///
+/// Only the empty ones are drawn, and only once. What moves are layers that show more or less of one and the
+/// same picture. So nothing has to be painted 15 times per second.
 final class LevelView: NSView {
-    fileprivate var place = LevelBoard.Place.outgoing
-    /// Which of the bars it shows, and whether it is a single one that grows to the right.
-    fileprivate var channels = 0..<0
-    fileprivate var isLying = false
-    private var bars: [Double] = []
+    fileprivate var side = Side.sending
+    /// The first one is 0.
+    fileprivate var channels = 0..<0 { didSet { if channels != oldValue { rebuild() } } }
+    /// Nothing can ever come there.
+    fileprivate var pale: Set<Int> = [] { didSet { if pale != oldValue { needsDisplay = true } } }
+    private var levels: [Double] = []
+    /// Of all channels of this side, as somebody has said it last.
+    private var last: [Double] = []
+    private var fills: [CALayer] = []
 
     /// Above -12 dB it is loud, above -3 dB nearly at the limit.
     private static let steps: [(from: Double, color: NSColor)] = [
-        (0, .systemGreen), (0.8, .systemYellow), (0.95, .systemRed),
+        (0, Look.green), (0.8, Look.yellow), (0.95, Look.red),
     ]
+
+    /// A full level, one point wide and a hundred high.
+    private static let full: CGImage? = {
+        let context = CGContext(
+            data: nil, width: 1, height: 100, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpace(name: CGColorSpace.sRGB)!,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        for step in steps {
+            context?.setFillColor(step.color.cgColor)
+            context?.fill(CGRect(x: 0, y: step.from * 100, width: 1, height: 100 - step.from * 100))
+        }
+        return context?.makeImage()
+    }()
 
     override init(frame: NSRect) {
         super.init(frame: frame)
         wantsLayer = true
         layerContentsRedrawPolicy = .onSetNeedsDisplay
-        setAccessibilityElement(true)
-        setAccessibilityRole(.levelIndicator)
-        setAccessibilityLabel(Words.level.text)
+        // The headphones below say what every channel is.
+        setAccessibilityElement(false)
     }
 
     @available(*, unavailable) required init?(coder: NSCoder) { fatalError("There is no such file") }
 
-    fileprivate func show(_ all: [Double]) {
-        let new = channels.map { $0 < all.count ? all[$0] : 0 }
-        // Half a point is not worth it, except at the end: then it should be empty.
-        let length = isLying ? bounds.width : bounds.height
-        let hasMoved = new.count != bars.count || zip(new, bars).contains { new, old in
-            abs(new - old) * length >= 0.5 || (new == 0) != (old == 0)
+    private func rebuild() {
+        fills.forEach { $0.removeFromSuperlayer() }
+        fills = channels.map { _ in
+            let fill = CALayer()
+            (fill.contents, fill.masksToBounds, fill.cornerRadius) = (Self.full, true, Look.levelCorner)
+            // No blur between the colors, and nothing glides by itself.
+            fill.magnificationFilter = .nearest
+            fill.actions = Dictionary(
+                uniqueKeysWithValues: ["bounds", "position", "contentsRect", "hidden"].map { ($0, NSNull()) })
+            fill.isHidden = true
+            layer?.addSublayer(fill)
+            return fill
         }
-        guard hasMoved else { return }
-        bars = new
+        levels = []
+        show(last)
         needsDisplay = true
     }
 
-    override func accessibilityValue() -> Any? { "\(Int(((bars.max() ?? 0) * 100).rounded())) %" }
-
-    #if DEMO
-    /// How often any of them was drawn.
-    static var drawn = 0
-    #endif
-
-    override func draw(_: NSRect) {
-        #if DEMO
-        Self.drawn += 1
-        #endif
-        guard let context = NSGraphicsContext.current?.cgContext, !bars.isEmpty else { return }
-        let rooms = Self.rooms(bars.count, in: bounds.size)
-        context.setFillColor(NSColor.quaternaryLabelColor.cgColor)
-        context.fill(rooms)
-        for (i, step) in Self.steps.enumerated() {
-            let end = i + 1 < Self.steps.count ? Self.steps[i + 1].from : 1
-            let parts = zip(rooms, bars).compactMap { room, value -> CGRect? in
-                let (from, to) = (step.from, min(value, end))
-                guard to > from else { return nil }
-                return isLying
-                    ? CGRect(x: room.width * from, y: 0, width: room.width * (to - from), height: room.height)
-                    : CGRect(
-                        x: room.minX, y: room.height * from, width: room.width,
-                        height: room.height * (to - from))
-            }
-            context.setFillColor(step.color.cgColor)
-            context.fill(parts)
+    fileprivate func show(_ all: [Double]) {
+        last = all
+        let height = bounds.height
+        guard height > 0 else { return }
+        if levels.count != fills.count { levels = fills.map { _ in 0 } }
+        for (i, channel) in channels.enumerated() {
+            let level = channel < all.count && !pale.contains(channel) ? all[channel] : 0
+            // Half a point is not worth it, except at the end: then it should be empty.
+            guard abs(level - levels[i]) * height >= 0.5 || (level == 0) != (levels[i] == 0) else { continue }
+            levels[i] = level
+            #if DEMO
+            Self.moved += 1
+            #endif
+            fills[i].isHidden = level == 0
+            fills[i].frame = CGRect(
+                x: Self.left(i), y: 0, width: Look.levelWidth, height: max(1, height * level))
+            fills[i].contentsRect = CGRect(x: 0, y: 0, width: 1, height: max(0.01, level))
         }
     }
 
-    /// Side by side. Eight of them always stand together, like in a stream.
-    private static func rooms(_ count: Int, in size: CGSize) -> [CGRect] {
-        let gaps = CGFloat((count - 1) / 8) * 4 + CGFloat(count - 1) * 1.5
-        let width = (size.width - gaps) / CGFloat(count)
-        return (0..<count).map { i in
-            CGRect(
-                x: CGFloat(i) * (width + 1.5) + CGFloat(i / 8) * 4, y: 0, width: width, height: size.height)
+    #if DEMO
+    /// How often any of them moved.
+    static var moved = 0
+    #endif
+
+    private static func left(_ i: Int) -> Double {
+        Double(i) * Look.place + (Look.place - Look.levelWidth) / 2
+    }
+
+    override func draw(_: NSRect) {
+        for (i, channel) in channels.enumerated() {
+            Look.emptyLevel.withAlphaComponent(pale.contains(channel) ? Look.pale : 1).setFill()
+            NSBezierPath(
+                roundedRect: NSRect(x: Self.left(i), y: 0, width: Look.levelWidth, height: bounds.height),
+                xRadius: Look.levelCorner, yRadius: Look.levelCorner
+            ).fill()
         }
+    }
+
+    override func setFrameSize(_ size: NSSize) {
+        super.setFrameSize(size)
+        levels = []
+        show(last)
+        needsDisplay = true
     }
 }
 
 /// The same in SwiftUI.
-struct LevelStrip: NSViewRepresentable {
+struct LevelRow: NSViewRepresentable {
     let board: LevelBoard
-    let place: LevelBoard.Place
+    let side: Side
     let channels: Range<Int>
-    var isLying = false
+    let pale: Set<Int>
 
     func makeNSView(context _: Context) -> LevelView {
         let view = LevelView()
@@ -124,43 +150,7 @@ struct LevelStrip: NSViewRepresentable {
     func updateNSView(_ view: LevelView, context _: Context) { update(view) }
 
     private func update(_ view: LevelView) {
-        (view.place, view.channels, view.isLying) = (place, channels, isLying)
+        (view.side, view.channels, view.pale) = (side, channels, pale)
         board.add(view)
-    }
-}
-
-/// The levels of what programs play. Up to eight channels have a line each. More of them stand side by side,
-/// so that the window stays small.
-struct LevelBars: View {
-    let board: LevelBoard
-    let channels: Int
-
-    var body: some View {
-        VStack(spacing: 4) {
-            if channels > 8 {
-                // Two rows of 32 are easier to read than one of 64.
-                ForEach(Array(stride(from: 0, to: channels, by: 32)), id: \.self) { first in
-                    let last = min(channels, first + 32)
-                    HStack(spacing: 8) {
-                        number("\(first + 1)–\(last)", width: 40)
-                        LevelStrip(board: board, place: .outgoing, channels: first..<last).frame(height: 30)
-                    }
-                }
-            } else {
-                ForEach(0..<channels, id: \.self) { channel in
-                    HStack(spacing: 8) {
-                        number("\(channel + 1)", width: 14)
-                        LevelStrip(
-                            board: board, place: .outgoing, channels: channel..<channel + 1, isLying: true
-                        ).frame(height: 6)
-                    }
-                }
-            }
-        }
-    }
-
-    private func number(_ text: String, width: Double) -> some View {
-        Text(verbatim: text).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-            .frame(width: width, alignment: .trailing).accessibilityHidden(true)
     }
 }

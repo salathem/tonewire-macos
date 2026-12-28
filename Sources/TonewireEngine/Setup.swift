@@ -23,11 +23,23 @@ public enum SoundDelay {
     static func cardFrames(sending: Int, receiving: [Int]) -> Int {
         // What goes out waits until the block of the card is full, and then for its packet.
         let out = (Double(sending) - 1.9) * 48
-        // What comes in has to be there before the card begins to play the block, and then for all of it. On
-        // top comes the packet itself.
-        let into = receiving.map { (Double($0) - 1.7) * 48 / 2 }
+        // What comes in has to be there before the card begins to play the block, and then for all of it.
+        // That should take about half of the time, so that the other half is left for packets that are late.
+        let into = receiving.map { Double($0) * 12.8 }
         let most = min(out, into.min() ?? .infinity)
         return [256, 128, 64].first { Double($0) <= most } ?? 32
+    }
+
+    /// How long the streams of a timeline may wait for each other without anybody hearing it. `delays`: of
+    /// all streams on it, in milliseconds.
+    static func timing(_ delays: [Int], cardFrames: Int) -> Receiver.Timing {
+        let least = Double(delays.min() ?? usual)
+        // Two blocks of the card, a packet and the filter.
+        let needed = 2 * Double(cardFrames) / 48 + 1.45
+        // Not all of the rest: while they wait, this computer may be late too.
+        return Receiver.Timing(
+            patience: Int64(max((least - needed) * 0.6, 0.5) * 1e6), closeness: Int64(min(5, least / 2) * 1e6)
+        )
     }
 }
 

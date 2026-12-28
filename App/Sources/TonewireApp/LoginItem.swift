@@ -76,6 +76,16 @@ protocol AppMemory: AnyObject {
     var hasAskedAboutLogin: Bool { get set }
     /// The version of the app that macOS knows. After an update it wants to be told again.
     var registeredVersion: String? { get set }
+    /// Some program has already played into the card. So nobody has to learn any more how that works.
+    var hasEverPlayed: Bool { get set }
+    /// With what somebody has listened to a single channel the last time, and how loud.
+    var cueDevice: String? { get set }
+    var cueDeviceName: String? { get set }
+    var cueVolume: Double? { get set }
+    /// The device that gives us the clock, and the networks that get it from us.
+    var clockDevice: String? { get set }
+    var clockDeviceName: String? { get set }
+    var clockNetworks: Set<String> { get set }
 }
 
 final class UserMemory: AppMemory {
@@ -84,9 +94,37 @@ final class UserMemory: AppMemory {
         get { defaults.bool(forKey: "hasAskedAboutLogin") }
         set { store(newValue, "hasAskedAboutLogin") }
     }
+    var hasEverPlayed: Bool {
+        get { defaults.bool(forKey: "hasEverPlayed") }
+        set { store(newValue, "hasEverPlayed") }
+    }
     var registeredVersion: String? {
         get { defaults.string(forKey: "registeredVersion") }
         set { store(newValue, "registeredVersion") }
+    }
+    var cueDevice: String? {
+        get { defaults.string(forKey: "cueDevice") }
+        set { store(newValue, "cueDevice") }
+    }
+    var cueDeviceName: String? {
+        get { defaults.string(forKey: "cueDeviceName") }
+        set { store(newValue, "cueDeviceName") }
+    }
+    var cueVolume: Double? {
+        get { defaults.object(forKey: "cueVolume") as? Double }
+        set { store(newValue, "cueVolume") }
+    }
+    var clockDevice: String? {
+        get { defaults.string(forKey: "clockDevice") }
+        set { store(newValue, "clockDevice") }
+    }
+    var clockDeviceName: String? {
+        get { defaults.string(forKey: "clockDeviceName") }
+        set { store(newValue, "clockDeviceName") }
+    }
+    var clockNetworks: Set<String> {
+        get { Set(defaults.stringArray(forKey: "clockNetworks") ?? []) }
+        set { store(newValue.sorted(), "clockNetworks") }
     }
 
     private func store(_ value: Any?, _ key: String) {

@@ -5,6 +5,8 @@ import AVFoundation
 import CoreAudio
 import Synchronization
 import TonewireAudio
+import TonewireCore
+import TonewireNet
 
 /// The real sound card, through Core Audio.
 ///
@@ -14,10 +16,12 @@ public final class TonewireCard: SoundCard {
     static let back = "org.tonewire.back"
     private static let bundle = "/Library/Audio/Plug-Ins/HAL/Tonewire.driver"
     /// What only our driver has: `tcfg` is a dictionary with `name` and `channels`, `tcli` a list of
-    /// programs, and `tver` its version as a text. The back answers for the whole driver.
+    /// programs, and `tver` its version as a text. The back answers for the whole driver. Since version 2,
+    /// `tclk` is a dictionary that says where its clock is, and with `ppm` in it, it can be led.
     private static let config: AudioObjectPropertySelector = 0x7463_6667
     private static let clients: AudioObjectPropertySelector = 0x7463_6C69
     private static let version: AudioObjectPropertySelector = 0x7476_6572
+    private static let clock: AudioObjectPropertySelector = 0x7463_6C6B
 
     /// What macOS lets us do. Only a test has another one, because otherwise macOS would ask the user.
     struct Access: Sendable {
@@ -154,7 +158,18 @@ public final class TonewireCard: SoundCard {
         }
     }
 
+    public func clock() -> CardSteering.Point? {
+        guard let clock = Self.find()?.thing(Self.clock) as? [String: Any],
+              let frame = clock["frame"] as? Int64, let ticks = clock["time"] as? Int64, ticks > 0
+        else { return nil }
+        return CardSteering.Point(frame: frame, time: HostClock.time(ofTicks: UInt64(ticks)))
+    }
+
     // MARK: - Changing
+
+    public func lead(_ millionths: Double) {
+        Self.find()?.set(Self.clock, to: ["ppm": millionths] as CFDictionary)
+    }
 
     public func askForPermission() { access.ask(changed) }
 

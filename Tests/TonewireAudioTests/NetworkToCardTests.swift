@@ -101,6 +101,28 @@ import TonewireTestSupport
         #expect(whole > 300 && said >= 3)
     }
 
+    /// Too late for the card is too late, even if the receiver could still use it.
+    @Test("Packets that come after the card would have needed them are counted", arguments: [2.0, 20, 60])
+    func tooLateForTheCard(jam: Double) {
+        let talker = TestTalker().with {
+            $0.delay = { packet, second in
+                0.2 + (second >= 5 ? max(0, jam - (second - 5) * 1000) : 0) + Double(packet % 1000) * 1e-5
+            }
+        }
+        let bench = NetworkBench([0: talker], frames: 64)
+        (bench.card.isMinimumExact, bench.card.minimumDelay) = (true, 10_000_000)
+        bench.run(4.9)
+        #expect(bench.card.takeLate() == 0)
+        bench.run(2)
+        let late = bench.card.takeLate()
+        print("Stuck for \(jam) ms with a delay of 10 ms: \(late) late, \(bench.status.dropouts) dropouts")
+        #expect((late > 0) == (jam > 10) && (bench.status.dropouts > 0) == (jam > 10))
+        #expect(late <= Int(jam) && bench.network.status().late == 0)
+        // After that everything is as before.
+        bench.run(2)
+        #expect(bench.card.takeLate() == 0 && bench.status.isPlaying)
+    }
+
     // MARK: - Jams
 
     /// From second 5 on everything is `later` milliseconds late. After `length` seconds everything that is still

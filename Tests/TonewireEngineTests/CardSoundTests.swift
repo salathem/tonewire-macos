@@ -119,7 +119,7 @@ private final class Blocks {
                 }
                 ring.end()
             }
-            write(fromNetwork.together, 0..<64)
+            write(fromNetwork.shared(0), 0..<64)
             for slot in alone { write(fromNetwork.alone(slot), slot * 8..<slot * 8 + 8) }
             card.time.mHostTime = HostClock.ticks(at: time + length)
             sound.fill(card.list.unsafeMutablePointer, &card.time)
@@ -250,8 +250,12 @@ private final class Blocks {
     /// The same as for the tests of `TonewireNet`.
     @Test func testsSendOnlyOverTheLoopback() throws {
         let sender = /\b(StreamSender|SendSocket|Transmission|NetworkOutlet|TonewireCard)\(|\bsendto\(/
+        // A clock in a real network could stop the sound of a whole hall, and a real sound card could be in
+        // use.
+        let real = /\b(NetworkRoom|NetworkClockLeader)\(|(SystemCue|SystemClocks|CuePlayer)\(\)|SystemOutputD/
         for (name, text) in try code(".") {
             #expect((text.firstMatch(of: sender) != nil) == ["EngineLoopback"].contains(name), "\(name)")
+            #expect(text.firstMatch(of: real) == nil || name == "CardSoundTests", "\(name)")
         }
     }
 }

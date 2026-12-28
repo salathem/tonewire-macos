@@ -2,6 +2,7 @@
 // Copyright 2026 The Tonewire authors
 
 import TonewireAudio
+import TonewireCore
 import TonewireNet
 
 /// Where the streams go out, on one network interface. `NetworkOutlet` is the real one.
@@ -10,33 +11,24 @@ public protocol StreamOutlet: Sendable {
     @discardableResult func begin(_ stream: OwnStream, from source: any BlockSource) -> Bool
     /// Fades out and says goodbye. Returns at once.
     func stop()
-    /// The computer was asleep. What the network clock said before that is worth nothing any more.
-    func wakeUp()
     var status: [UInt64: SendingStatus] { get }
 }
 
-/// A sender that follows the clock of its network. It keeps trying by itself, whatever happens to the
-/// network.
-final class NetworkOutlet: StreamOutlet {
-    private let clock: NetworkClock
+/// A sender that follows the clock of its network, or the device that somebody has chosen. It keeps trying by
+/// itself, whatever happens to the network.
+struct NetworkOutlet: StreamOutlet {
     private let sender: StreamSender
 
-    init(interface: String) {
-        clock = NetworkClock(interface: interface)
-        sender = StreamSender(interface: interface, clock: clock)
-        clock.start()
+    init(interface: String, _ clocks: SystemClocks) {
+        sender = StreamSender(
+            interface: interface, clock: clocks.networkClock(at: interface), pace: clocks.device)
     }
 
     func begin(_ stream: OwnStream, from source: any BlockSource) -> Bool {
         sender.begin(stream, from: source)
     }
 
-    func stop() {
-        sender.stop()
-        clock.stop()
-    }
-
-    func wakeUp() { clock.start() }
+    func stop() { sender.stop() }
     var status: [UInt64: SendingStatus] { sender.status }
 }
 
@@ -44,6 +36,8 @@ final class NetworkOutlet: StreamOutlet {
 public protocol StreamInlet: Sendable {
     /// These from now on. Those that stay the same are not interrupted.
     func want(_ streams: [WantedStream])
+    /// By timeline: how long the streams on it wait for each other. That interrupts nobody.
+    func set(_ timings: [Receiver.Timing])
     func stop()
     /// By slot.
     var status: [Int: ReceptionStatus] { get }
@@ -56,13 +50,15 @@ struct NetworkInlet: StreamInlet {
     private let receiver: StreamReceiver
     private let fromNetwork: StreamInputs
 
-    init(interface: String, into fromNetwork: StreamInputs) {
+    /// `sink`: brings everything to `fromNetwork`, perhaps with somebody who listens in between.
+    init(interface: String, into fromNetwork: StreamInputs, through sink: any BlockSink) {
         self.fromNetwork = fromNetwork
-        receiver = StreamReceiver(interface: interface, sink: fromNetwork)
+        receiver = StreamReceiver(interface: interface, sink: sink)
         receiver.start()
     }
 
     func want(_ streams: [WantedStream]) { receiver.want(streams) }
+    func set(_ timings: [Receiver.Timing]) { receiver.set(timings) }
     func stop() { receiver.stop() }
     var status: [Int: ReceptionStatus] { receiver.status }
     func takePeak(of channel: NetworkChannel) -> Float { fromNetwork.takePeak(of: channel) }

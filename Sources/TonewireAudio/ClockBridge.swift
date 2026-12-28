@@ -63,6 +63,8 @@ final class ClockBridge: Sendable {
     private let dropouts = Atomic(0)
     /// In nanoseconds, since somebody last asked. `max`: nothing has been playing.
     private let least = Atomic(Int64.max)
+    /// See `ReadingPosition.neededFrame`.
+    private let neededFrame = Atomic(-1)
     /// -1: nothing is playing.
     private let delay = Atomic<Int64>(-1)
     private let lastAsked = Atomic<Int64>(0)
@@ -127,6 +129,7 @@ final class ClockBridge: Sendable {
         let isPlaying = r.pointee.position.phase == .playing
         delay.store(isPlaying ? Int64(r.pointee.position.delay * 1e9) : -1, ordering: .relaxed)
         dropouts.store(r.pointee.position.dropouts, ordering: .relaxed)
+        neededFrame.store(r.pointee.position.neededFrame, ordering: .relaxed)
         if let reserve = r.pointee.position.reserve { least.min(Int64(reserve * 1e9), ordering: .relaxed) }
     }
 
@@ -178,6 +181,9 @@ final class ClockBridge: Sendable {
     private func silence(_ target: UnsafeMutablePointer<Float>, _ stride: Int, _ frames: Range<Int>) {
         for frame in frames { target[frame * stride] = 0 }
     }
+
+    /// For the writer, while it writes a block: the reader would have needed it before.
+    var isTooLate: Bool { ring.frame.map { $0 <= neededFrame.load(ordering: .relaxed) } ?? false }
 
     // MARK: - From any thread
 

@@ -8,6 +8,8 @@
 //   program <bundle>
 #include "standin.h"
 #include <CoreFoundation/CoreFoundation.h>
+#include <mach/mach_time.h>
+#include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -76,13 +78,18 @@ static UInt32 channels(void) {
     CFRelease(config);
     return count;
 }
-static void set(AudioObjectID object, CFStringRef key, CFTypeRef value) {
+static void set(AudioObjectID object, UInt32 what, CFStringRef key, CFTypeRef value) {
     const void *keys[] = {key}, *values[] = {value};
     CFDictionaryRef config = CFDictionaryCreate(NULL, keys, values, 1, &kCFTypeDictionaryKeyCallBacks,
                                                 &kCFTypeDictionaryValueCallBacks);
-    const AudioObjectPropertyAddress a = ADDRESS('tcfg');
+    const AudioObjectPropertyAddress a = ADDRESS(what);
     CHECK(AudioObjectSetPropertyData(object, &a, 0, NULL, sizeof config, &config) == noErr, "Configuring");
     CFRelease(config);
+}
+static void lead(Float64 ppm) {
+    CFNumberRef number = CFNumberCreate(NULL, kCFNumberFloat64Type, &ppm);
+    set(back(), 'tclk', CFSTR("ppm"), number);
+    CFRelease(number);
 }
 
 /// Both places give the same three values, and the card gives none.
@@ -128,6 +135,7 @@ typedef struct {
     AudioDeviceIOProcID ID;
     _Atomic UInt64 wrong, right, silent, longest, streak;   // in frames. `streak`: right ones without a gap
     _Atomic UInt32 heard;                                   // channels with sound in the last good frame
+    _Atomic SInt64 frame, time;                             // of the last block, as Core Audio names them
 } Program;
 
 static void open_(Program *program, AudioObjectID device) {
@@ -141,6 +149,7 @@ static void open_(Program *program, AudioObjectID device) {
           const Float32 *heard = in->mBuffers[0].mData;
           Float32 *plays = out->mBuffers[0].mData;
           const SInt64 first = (SInt64)inTime->mSampleTime, later = (SInt64)outTime->mSampleTime;
+          atomic_store(&program->time, (SInt64)inTime->mHostTime), atomic_store(&program->frame, first);
           for (UInt32 i = 0; i < frames * K; i++) plays[i] = tone(later + i / K, program->from, i % K);
           for (UInt32 i = 0; i < frames; i++, heard += K) {
               UInt32 n = 0;
@@ -171,6 +180,21 @@ static void expectSound(UInt32 count) {
     CHECK(atomic_load(&gMusic.heard) == count && atomic_load(&gApp.heard) == count,
           "%u and %u channels, not %u", atomic_load(&gMusic.heard), atomic_load(&gApp.heard), count);
     CHECK(atomic_load(&gMusic.wrong) == 0 && atomic_load(&gApp.wrong) == 0, "Wrong sound");
+}
+
+/// How many millionths faster than the clock of the Mac a program runs, over `seconds`. It only sees the
+/// times of its blocks.
+static Float64 speedOf(Program *program, Float64 seconds) {
+    mach_timebase_info_data_t timebase;
+    mach_timebase_info(&timebase);
+    SInt64 frames[2], times[2];
+    for (int i = 0; i < 2; i++) {
+        if (i) usleep((useconds_t)(seconds * 1e6));
+        do frames[i] = atomic_load(&program->frame), times[i] = atomic_load(&program->time);
+        while (frames[i] != atomic_load(&program->frame));
+    }
+    const Float64 passed = (Float64)(times[1] - times[0]) * timebase.numer / timebase.denom / 1e9;
+    return ((Float64)(frames[1] - frames[0]) / 48000 / passed - 1) * 1e6;
 }
 
 int main(int count, char **words) {
@@ -239,7 +263,7 @@ int main(int count, char **words) {
         const UInt32 told = atomic_load(&configs);
         const UInt64 silent = atomic_load(&gApp.silent);
         CFNumberRef wanted = CFNumberCreate(NULL, kCFNumberSInt32Type, &numbers[i]);
-        set(i % 2 ? driver() : back(), CFSTR("channels"), wanted);
+        set(i % 2 ? driver() : back(), 'tcfg', CFSTR("channels"), wanted);
         CFRelease(wanted);
         WAIT(atomic_load(&configs) > told && channels() == numbers[i], "%u channels do not arrive",
              numbers[i]);
@@ -250,10 +274,27 @@ int main(int count, char **words) {
     printf(
         "ok: 64, 33, 1, 32, 63 and 8 channels while both play: silent for a moment, and right afterwards\n");
 
+    // The app leads the clock of the card. Whoever plays notices nothing, only that the times pass faster.
+    static _Atomic UInt32 clocks;
+    const AudioObjectPropertyAddress clock = ADDRESS('tclk');
+    AudioObjectAddPropertyListenerBlock(
+        back(), &clock, queue,
+        ^(UInt32 n, const AudioObjectPropertyAddress *a) { (void)n, (void)a, atomic_fetch_add(&clocks, 1); });
+    const Float64 before = speedOf(&gMusic, 1);
+    CHECK(fabs(before) < 1, "Without a leader it runs %f millionths too fast", before);
+    for (int second = 0; second < 3; second++) lead(-50), usleep(1000000);
+    const Float64 led = speedOf(&gMusic, 1.5), here = speedOf(&gApp, 1);
+    CHECK(fabs(led + 50) < 1 && fabs(here + 50) < 1, "Led at -50 it runs at %f and %f", led, here);
+    CHECK(thing(card(), 'tclk') == NULL, "The clock is at the card too");
+    WAIT(atomic_load(&clocks) == 1, "Told %u times that somebody leads", atomic_load(&clocks));
+    expectSound(8);
+    printf("ok: the app leads the clock, and the other program follows: %.1f and %.1f millionths\n", led,
+           here);
+
     // A new name. The card goes away and comes back. The app at the back notices nothing.
     const AudioObjectID old = card(), hidden = back();
     const UInt32 told = atomic_load(&lists);
-    set(back(), CFSTR("name"), CFSTR("Stage"));
+    set(back(), 'tcfg', CFSTR("name"), CFSTR("Stage"));
     WAIT(atomic_load(&lists) > told, "The card does not go away");
     CHECK(card() == 0 && back() == hidden, "It is still there");
     WAIT(atomic_load(&lists) > told + 1, "The card does not come back");

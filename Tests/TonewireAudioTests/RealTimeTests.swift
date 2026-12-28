@@ -306,17 +306,25 @@ private final class FullReceiver {
 
 /// What is in the source, because a test can only see what happens.
 @Suite struct SourceTests {
+    /// These have a thread of their own and may wait, but never on the way of the sound. What they may do with
+    /// a card is in another test, see `AudioDeviceClockTests`.
+    private static let apart = ["AudioDeviceClock.swift", "CuePlayer.swift", "OutputDevices.swift"]
+
     @Test("Architecture: it opens no card and sends nothing") func onlyCalculates() throws {
         let folder = URL(filePath: #filePath).deletingLastPathComponent()
             .appending(path: "../../Sources/TonewireAudio").standardizedFileURL
         let files = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
         #expect(files.count >= 8)
-        for file in files {
+        for file in files where !Self.apart.contains(file.lastPathComponent) {
+            // It fills the blocks of Core Audio, so it knows what they look like. All the rest holds for it
+            // too.
+            let knowsBlocks = file.lastPathComponent == "CueSound.swift"
+            let modules = ["Darwin", "Synchronization", "TonewireCore", "TonewireNet"]
             let code = try String(contentsOf: file, encoding: .utf8).split(separator: "\n")
                 .filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("//") }
             for line in code where line.contains("import ") {
                 let module = line.split(separator: " ").last.map(String.init) ?? ""
-                #expect(["Darwin", "Synchronization", "TonewireCore", "TonewireNet"].contains(module), "\(file)")
+                #expect(modules.contains(module) || knowsBlocks && module == "CoreAudio", "\(file)")
             }
             let all = code.joined(separator: "\n")
             let card = /\b(Audio(Device|Object|Unit|Component|Queue)\w*|AVAudio\w*|dlopen)/

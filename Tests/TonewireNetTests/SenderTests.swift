@@ -725,18 +725,18 @@ extension LoopbackTests {
             #expect(source.overlaps.load(ordering: .relaxed) == 0)
         }
 
-        /// The real-time thread does not get its turn for 60 ms. That must not stay hidden, and what cannot be made
-        /// up for is left out.
+        /// The real-time thread does not get its turn for 160 ms. That must not stay hidden, and what cannot
+        /// be made up for is left out.
         @Test("Section 6: a computer that was stuck shows in the status") func stuck() async throws {
             let (speaker, source, here) = (Speaker(), TestSource(constant: 0.4), Eavesdropper(one, port))
             defer { speaker.sender.stop(); here.stop() }
             speaker.sender.begin(.test(one, port), from: source)
             #expect(await until { speaker.state() == .sending && here.count > 100 })
             _ = speaker.sender.status
-            await source.suspendThread(for: 0.06)
+            await source.suspendThread(for: 0.16)
             await pause(0.3)
             let lateness = speaker.sender.status[7]?.lateness ?? 0
-            #expect(lateness > 50 * FrameTime.millisecond, "\(lateness)")
+            #expect(lateness > 150 * FrameTime.millisecond, "\(lateness)")
             await pause(0.1)
             #expect((speaker.sender.status[7]?.lateness ?? .max) < 50 * FrameTime.millisecond)
             // The numbers of the packets go on, and the timestamps have jumped. Then it begins from silence.
