@@ -542,7 +542,7 @@ static const Property PROPERTIES[] = {
     {AT_DEVICE, kAudioDevicePropertyPreferredChannelsForStereo, 6, BYTES, 8, 0, false, NULL},
     {AT_DEVICE, kAudioDevicePropertyPreferredChannelLayout, 6, BYTES, 12, 0, false,
      NULL}, // more, see `sizeOf`
-    {AT_DEVICE, kAudioDevicePropertyWantsStreamFormatsRestored, 7, NUMBER, 4, 0, false, NULL},
+    {AT_DEVICE, 'resf' /* kAudioDevicePropertyWantsStreamFormatsRestored */, 7, NUMBER, 4, 0, false, NULL},
     {AT_DEVICE, kAudioDevicePropertyZeroTimeStampPeriod, 7, NUMBER, 4, PERIOD, false, NULL},
 
 #define STREAM(where, direction) \

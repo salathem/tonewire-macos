@@ -25,6 +25,8 @@ jobs:
       - name: The driver
         run: Driver/build.sh out
       - name: The app
+        if: always()
         run: App/build.sh out
       - name: Rules and calculations
+        if: always()
         run: swift test --filter TonewireCoreTests

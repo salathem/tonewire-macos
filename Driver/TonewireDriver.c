@@ -39,6 +39,8 @@
 #define BACK_UID "org.tonewire.back"
 #define MODEL_UID "org.tonewire.model"
 #define MANUFACTURER "Tonewire"
+// kAudioDevicePropertyWantsStreamFormatsRestored. Xcode knows this name only since version 27.
+#define WANTS_STREAM_FORMATS_RESTORED 'resf'
 
 /// What only this driver has, see `own`. The app writes the same four.
 enum { OWN_VERSION = 'tver', OWN_CONFIG = 'tcfg', OWN_CLIENTS = 'tcli', OWN_CLOCK = 'tclk' };
@@ -975,7 +977,7 @@ static OSStatus askDevice(UInt32 device, State state, const AudioObjectPropertyA
             return giveList(question, &range, 1, sizeof range);
         }
         // There is only one format, so there is nothing to bring back after a restart.
-        case kAudioDevicePropertyWantsStreamFormatsRestored: return giveNumber(question, 0);
+        case WANTS_STREAM_FORMATS_RESTORED: return giveNumber(question, 0);
 
         case kAudioObjectPropertyOwnedObjects:
         case kAudioDevicePropertyStreams: {
