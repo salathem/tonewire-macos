@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.2
+
+- **Streams are announced every ten seconds again, also in a network with many others.** With about 40 streams it was only every 20 to 40 seconds. A console that had chosen a stream of this Mac could leave it for a few seconds.
+
 ## 0.3.1
 
 First public version.
