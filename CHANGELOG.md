@@ -2,7 +2,7 @@
 
 ## 0.3.2
 
-- **Streams are announced every ten seconds again, also in a network with many others.** With about 40 streams it was only every 20 to 40 seconds. A console that had chosen a stream of this Mac could leave it for a few seconds.
+- **Streams are announced every ten seconds again, also in a network with many others.** With about 40 streams it was only every 20 to 40 seconds. A mixing console that we measured drops a stream when it has not been announced for about 40 seconds, although its sound still arrives. Then it was silent for up to 8 seconds, until the next announcement.
 
 ## 0.3.1
 

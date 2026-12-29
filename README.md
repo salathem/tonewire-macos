@@ -16,17 +16,18 @@ A sound card for your network cable. Every program on the Mac can use sound that
 
 ## Is it ready?
 
-**It is an early version.** It has run on one Mac, together with one PC with Tonewire for Windows. Please try it yourself before you rely on it at an event.
+**It is an early version.** It has run on two Macs, together with one PC with Tonewire for Windows and one mixing console. Please try it yourself before you rely on it at an event.
 
 | Measured | Result |
 |---|---|
 | Mac to PC and PC to Mac at the same time, 8 channels each way, more than two hours | No packet lost. Once the PC began its stream anew, with 6 seconds of silence |
+| Mac to a mixing console, 2 channels for an hour, with about 40 other streams in the network | No packet lost on the network, and the console had sound all the time |
 | Cable out and in again, three times | Sound back 4 to 6 seconds after plugging in. Nearly all of that is macOS getting its address |
 | The card and all streams at the speed of another sound card | Within one millionth |
 
 Everything that was measured, also what went wrong: [IMPLEMENTATIONS](https://github.com/salathem/tonewire/blob/main/IMPLEMENTATIONS.md).
 
-**Not tested:** Dante and RAVENNA devices, this version with a real console, more than 8 channels over a real network, several senders at once, and giving the clock in a real network. Nobody has certified it, and it does not claim to conform to AES67.
+**Not tested:** Dante and RAVENNA devices, more than 16 channels over a real network, more than two Macs that send at once, and giving the clock in a real network. Nobody has certified it, and it does not claim to conform to AES67.
 
 ## Install
 
