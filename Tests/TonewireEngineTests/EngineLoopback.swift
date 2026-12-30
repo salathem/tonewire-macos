@@ -33,6 +33,13 @@ final class LoopbackNetwork: Sendable {
     private let ahead: Int64 = 1_798_761_600 * FrameTime.second
     private let hasClock = Atomic(false)
     private let routerNumber = Atomic(1)
+    /// What macOS says about the router. `silent`: it names one that does not answer. `heard`: the same, but
+    /// it is in the table of neighbours.
+    enum Router { case known, silent, heard, none }
+    let routerState = Mutex(Router.known)
+    /// So many times faster time passes for the rules of the network.
+    let speed = Atomic(1)
+    private let began = HostClock.now
     /// Takes the place of a `NetworkWatch` for whoever has none.
     private let permit = SendPermit()
     private let isClosing = Atomic(false)
@@ -82,7 +89,10 @@ final class LoopbackNetwork: Sendable {
             Self.mustBeLoopback()
             let setup = NetworkWatch.Setup(
                 interface: Self.name, place: look, sighting: { [self] _, ours in sighting(ours) },
-                isWiFi: { _ in false }, slept: { 0 }, secondsSince1970: { 1_798_761_600 })
+                isWiFi: { _ in false }, slept: { 0 }, secondsSince1970: { 1_798_761_600 },
+                now: { [self] in
+                    began + (HostClock.now - began) * Int64(speed.load(ordering: .relaxed))
+                })
             return NetworkRoom(watch: NetworkWatch(setup, networkClock(), networks, false))
         }
     }
@@ -96,9 +106,14 @@ final class LoopbackNetwork: Sendable {
     private func sighting(_ ours: UInt32?) -> NetworkSighting {
         let hardware = "0:0:5e:0:53:" + String(router, radix: 16)
         let isLinked = place.withLock { if case .some(.some) = $0 { true } else { false } }
+        let router: NetworkSighting.Router = switch routerState.withLock(\.self) {
+        case .known: .known(hardware: hardware, address: "192.0.2.1")
+        case .silent: .expected
+        case .heard: .heard(hardware: hardware, address: "192.0.2.1", age: 0)
+        case .none: .none
+        }
         return NetworkSighting(
-            isLinked: isLinked, address: ours, mask: TonewireTestSupport.address("255.0.0.0"),
-            router: .known(hardware: hardware, address: "192.0.2.1"))
+            isLinked: isLinked, address: ours, mask: TonewireTestSupport.address("255.0.0.0"), router: router)
     }
 
     private func networkClock() -> NetworkClock {

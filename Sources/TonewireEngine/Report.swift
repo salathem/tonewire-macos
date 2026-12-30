@@ -34,6 +34,8 @@ public struct Report: Equatable, Sendable {
     public var isSounding = false
     /// For devices that do not find the streams by themselves. Empty: they have not been announced yet.
     public var descriptions: [Description] = []
+    /// Of the driver. It rises whenever that changes. `nil`: it is not there.
+    public var cardVersion: Int?
     /// The driver of the sound card is on this Mac.
     public var hasCard = true
     /// It is older than the one that belongs to this app.
@@ -107,6 +109,10 @@ public enum Reason: Equatable, Sendable {
     case noNetworkAddress
     /// It looks at the first packets. Until it is certain what is in them, nobody hears them.
     case checkingStreams
+    /// Something should work and does not, so it has begun that anew.
+    case reconnecting
+    /// The same, but nothing has helped. It goes on trying, but now somebody should look.
+    case gaveUp
 
     /// The driver is not on this Mac.
     case cardNotInstalled
@@ -134,7 +140,7 @@ public enum Reason: Equatable, Sendable {
 
     /// It goes on by itself in a moment.
     public var isWaiting: Bool {
-        [.preparing, .checkingAddress, .checkingStreams, .recognisingNetwork].contains(self)
+        [.preparing, .checkingAddress, .checkingStreams, .recognisingNetwork, .reconnecting].contains(self)
     }
 }
 

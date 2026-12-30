@@ -10,6 +10,9 @@ public struct NetworkSighting: Equatable, Sendable {
         case expected
         /// It has answered: its hardware address and its own one.
         case known(hardware: String, address: String)
+        /// The system does not say so, but somebody on this computer has heard from it, so long ago. It may
+        /// have been in another network. So it only counts if that was after the cable went in.
+        case heard(hardware: String, address: String, age: Int64)
     }
 
     /// There is a cable in it, and somebody at the other end.
@@ -62,6 +65,10 @@ package struct NetworkRules: Sendable {
     package private(set) var networks: [KnownNetwork]
     /// Whether anybody wants to send at all.
     package var wantsToSend: Bool
+    /// `false`: somebody has decided for this computer that sound may go out in every network, also in one
+    /// that is not known yet. For computers that never go elsewhere. Only a «no» still counts there. It is
+    /// not about the clock.
+    package var asksFirst = true
 
     /// The last address of ours, also after the cable is out.
     private var address: UInt32?
@@ -96,13 +103,18 @@ package struct NetworkRules: Sendable {
     }
 
     /// Sound and its announcements.
-    package var maySend: Bool { wantsToSend && place?.sends == true }
+    package var maySend: Bool {
+        guard wantsToSend else { return false }
+        guard !asksFirst else { return place?.sends == true }
+        // Also before it is certain where we are: that can take a minute.
+        return (state != .away || before != .away) && place?.sends != false
+    }
 
     /// Whoever sends must have allowed that here first. Somebody who only listens can lead the clock all the
     /// same. After every cable it ends: whoever leads has to listen first whether somebody else does by now.
     package var mayLead: Bool {
         guard let here, here.givesClock else { return false }
-        return !wantsToSend || here.sends == true
+        return !wantsToSend || maySend
     }
 
     /// Only then anybody needs the ports of a network clock. Other programs may need them too.
@@ -178,13 +190,14 @@ package struct NetworkRules: Sendable {
     }
 
     private mutating func recognise(_ new: NetworkSighting, _ ours: UInt32, at now: Int64, _ clock: Int64) {
-        if case .known(let hardware, let router) = new.router {
+        if let (hardware, router) = answered(new.router, at: now) {
             let id = Self.id(hardware, router, new.mask, ours)
             guard state != .here(id) else { return isUnproven = false }
             // Until now it was here without a router. If somebody has decided something in the meantime, that
             // was meant for this network. Only its router was late.
             let meant = hasAnswered && here?.hasRouter == false ? here : nil
-            if state != .recognising { begin(at: now) }
+            if state != .recognising, !isSamePlace(id) { begin(at: now) }
+            isUnproven = false
             enter(id, hasRouter: true, new, ours, clock)
             guard let meant, let i = networks.firstIndex(where: { $0.id == id }) else { return }
             // What was decided here with the router counts more.
@@ -195,10 +208,28 @@ package struct NetworkRules: Sendable {
         }
         // A router that no longer answers changes nothing, as long as the cable was in all the time.
         guard state == .recognising || isUnproven && here?.hasRouter == true else { return }
-        let patience = new.router == .expected ? Self.waitsForAnswer : Self.waitsForNone
+        let patience = new.router == .none ? Self.waitsForNone : Self.waitsForAnswer
         guard now - since >= patience else { return }
         if state != .recognising { begin(at: now) }
         enter(Self.id("", "", new.mask, ours), hasRouter: false, new, ours, clock)
+    }
+
+    /// The cable was in all the time, and only its router was late. If nobody has to be asked, that is no
+    /// reason to stop.
+    private func isSamePlace(_ id: String) -> Bool {
+        !asksFirst && !isUnproven && here?.hasRouter == false && maySend
+            && networks.first { $0.id == id }?.sends != false
+    }
+
+    /// The router, if it is certain that it has answered in this network.
+    private func answered(_ router: NetworkSighting.Router, at now: Int64) -> (String, String)? {
+        switch router {
+        case .known(let hardware, let address): (hardware, address)
+        // The system counts in whole seconds.
+        case .heard(let hardware, let address, let age) where now - age >= since + FrameTime.second:
+            (hardware, address)
+        case .none, .expected, .heard: nil
+        }
     }
 
     private mutating func enter(

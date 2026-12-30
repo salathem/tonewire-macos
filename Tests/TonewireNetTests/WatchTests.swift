@@ -137,7 +137,7 @@ private final class Counter: Sendable {
     @Test("Several services at one interface: the one that we send from, in any order") func services() {
         func service(_ ours: String, _ router: UInt8?) -> NetworkService {
             NetworkService(
-                interface: "en99", addresses: [ours], masks: ["255.255.255.0"], hasRouter: router != nil,
+                interface: "en99", addresses: [ours], masks: ["255.255.255.0"], named: router.map { _ in "192.0.2.1" },
                 hardware: router.map { "0:0:5e:0:53:\($0)" }, router: router.map { _ in "192.0.2.1" })
         }
         var others = service("192.0.2.7", 3)
@@ -153,11 +153,74 @@ private final class Counter: Sendable {
         (silent.hardware, silent.router) = (nil, nil)
         let one = NetworkSighting.sighting(of: [silent], at: "en99", address("198.51.100.7"), isLinked: true)
         #expect(one.router == .expected)
+        // Another program has already talked to it.
+        let heard = NetworkSighting.sighting(
+            of: [silent], at: "en99", address("198.51.100.7"), isLinked: true
+        ) { $0 == address("192.0.2.1") ? NeighbourTable.Neighbour(hardware: "00:00:5e:00:53:01", age: 7) : nil }
+        #expect(heard.router == .heard(hardware: "00:00:5e:00:53:01", address: "192.0.2.1", age: 7))
         #expect(NetworkSighting.sighting(of: [], at: "en99", 5, isLinked: false)
             == NetworkSighting(isLinked: false, address: 5))
         // Without showing anything about the network of whoever runs the tests.
         #expect(NetworkSighting.now("en99", nil).address == nil)
         #expect(NetworkSighting.now(Loopback.interface, Loopback.address).router == .none)
+    }
+}
+
+/// Made by hand like the system gives it: a header, an address and a hardware address.
+@Suite struct NeighbourTableTests {
+    private let router = address("192.0.2.1")
+    private let interface: UInt32 = 7
+    private let keeps = 1200
+    private let now = 1_798_761_600
+
+    private func entry(
+        _ ours: UInt32, _ interface: UInt32, _ hardware: [UInt8], expires: Int, name: String = ""
+    ) -> [UInt8] {
+        var header = rt_msghdr()
+        header.rtm_rmx.rmx_expire = Int32(expires)
+        var rest: [UInt8] = [16, UInt8(AF_INET), 0, 0]
+        rest += [24, 16, 8, 0].map { UInt8(ours >> UInt32($0) & 0xFF) } + [UInt8](repeating: 0, count: 8)
+        rest += [20, UInt8(AF_LINK), UInt8(interface & 0xFF), UInt8(interface >> 8), 6]
+        rest += [UInt8(name.utf8.count), UInt8(hardware.count), 0] + Array(name.utf8) + hardware
+        rest += [UInt8](repeating: 0, count: (4 - rest.count % 4) % 4 + 4)
+        header.rtm_msglen = UInt16(MemoryLayout<rt_msghdr>.size + rest.count)
+        return withUnsafeBytes(of: header, Array.init) + rest
+    }
+
+    private func find(_ table: [UInt8]) -> NeighbourTable.Neighbour? {
+        table.withUnsafeBytes {
+            NeighbourTable.find(router, on: interface, in: $0, keeps: keeps, now: now)
+        }
+    }
+
+    @Test("Reads who has answered, when, and where") func reads() {
+        let hardware: [UInt8] = [0, 0, 0x5E, 0, 0x53, 0xAF]
+        let others = entry(address("192.0.2.2"), 7, [2, 2, 2, 2, 2, 2], expires: now + 5)
+            + entry(router, 8, [3, 3, 3, 3, 3, 3], expires: now + 5)
+        // It has answered 90 seconds ago. Written exactly like macOS does it, so the network stays the same.
+        let right = NeighbourTable.Neighbour(hardware: "00:00:5e:00:53:af", age: 90 * FrameTime.second)
+        #expect(find(others + entry(router, 7, hardware, expires: now + 1110)) == right)
+        #expect(find(entry(router, 7, hardware, expires: now + 1110, name: "en7") + others) == right)
+        #expect(find(others) == nil && find([]) == nil)
+        // Nobody has answered yet, or that was too long ago, or it is one of our own.
+        for one in [
+            entry(router, 7, [], expires: now + 20), entry(router, 7, hardware, expires: now - 1),
+            entry(router, 7, hardware, expires: 0), entry(router, 7, hardware, expires: now + 1201),
+        ] { #expect(find(one) == nil) }
+    }
+
+    @Test("Whatever is in it, it never crashes") func random() {
+        var random = SeededRandom(33)
+        let whole = entry(router, 7, [0, 0, 0x5E, 0, 0x53, 1], expires: now + 5)
+        for _ in 0..<20_000 {
+            var table = whole + whole
+            for _ in 0..<Int.random(in: 1...6, using: &random) {
+                table[Int.random(in: 0..<table.count, using: &random)] = .random(in: 0...255, using: &random)
+            }
+            _ = find(Array(table.prefix(Int.random(in: 0...table.count, using: &random))))
+        }
+        // The real one, without showing anything of it.
+        #expect(NeighbourTable.neighbour(router, on: 0) == nil)
     }
 }
 

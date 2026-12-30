@@ -88,6 +88,8 @@ public struct PTPListener: Sendable {
     public let domain: UInt8
     private var masters: [Master] = []
     private var chosen: PTPMessage.Sender?
+    /// When any clock in this domain last said something, whether it can be followed or not.
+    public private(set) var lastHeard: Int64?
 
     /// 0 to 127. In all others it finds nothing.
     public init(domain: UInt8 = 0) { self.domain = domain }
@@ -95,6 +97,7 @@ public struct PTPListener: Sendable {
     /// Any packet that came to the ports of a network clock. `arrival`: when it came, on our own clock.
     public mutating func take(_ packet: UnsafeRawBufferPointer, arrival: Int64) {
         guard let message = PTPMessage(packet), message.domain == domain else { return }
+        lastHeard = arrival
         let i = place(of: message.sender, at: arrival)
         masters[i].heard = max(masters[i].heard, arrival)
         switch message.content {

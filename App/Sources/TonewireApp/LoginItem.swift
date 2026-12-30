@@ -16,6 +16,9 @@ protocol LoginItem {
     func renew() async throws
     /// Shows the place where the user can allow it.
     func openSettings()
+    /// Begins the whole program once more. The new one waits until this one has gone, so this one has to end
+    /// right after that. If it throws, nothing has happened, and this one goes on.
+    func startAgain() async throws
 }
 
 enum LoginState { case off, on, needsApproval }
@@ -50,15 +53,24 @@ struct LaunchAgent: LoginItem {
     func turnOn() throws { try service.register() }
 
     func turnOff() async throws {
-        if isThisOne {
-            // The new one waits until this one has gone.
-            let configuration = NSWorkspace.OpenConfiguration()
-            configuration.createsNewApplicationInstance = true
-            configuration.arguments = [Launch.afterwards]
-            _ = try await NSWorkspace.shared.openApplication(
-                at: Bundle.main.bundleURL, configuration: configuration)
-        }
+        // The new one waits until this one has gone.
+        if isThisOne { try await open(Launch.afterwards) }
         try await service.unregister()
+    }
+
+    /// If macOS starts the app at login, the new one hands over to that one, see `Launch`. So it still begins
+    /// again after a crash.
+    func startAgain() async throws { try await open(Launch.again) }
+
+    private func open(_ argument: String) async throws {
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.createsNewApplicationInstance = true
+        configuration.arguments = [argument]
+        // Perhaps somebody is in the middle of a concert. Only whoever had the window open gets it again.
+        configuration.activates = argument != Launch.again
+        configuration.addsToRecentItems = false
+        _ = try await NSWorkspace.shared.openApplication(
+            at: Bundle.main.bundleURL, configuration: configuration)
     }
 
     func renew() async throws {
@@ -85,10 +97,18 @@ protocol AppMemory: AnyObject {
     /// The device that gives us the clock.
     var clockDevice: String? { get set }
     var clockDeviceName: String? { get set }
+    /// Whether somebody is asked before sound goes out in a new network. **If nobody can read it, it asks.**
+    var asksFirst: Bool { get set }
 }
 
 final class UserMemory: AppMemory {
-    private let defaults = UserDefaults.standard
+    private let defaults: UserDefaults
+    init(_ defaults: UserDefaults = .standard) { self.defaults = defaults }
+
+    var asksFirst: Bool {
+        get { defaults.object(forKey: "asksFirst") as? Bool ?? true }
+        set { store(newValue, "asksFirst") }
+    }
     var hasAskedAboutLogin: Bool {
         get { defaults.bool(forKey: "hasAskedAboutLogin") }
         set { store(newValue, "hasAskedAboutLogin") }

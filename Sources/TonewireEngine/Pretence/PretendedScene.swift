@@ -18,13 +18,17 @@ extension Engine {
                 card: card, openOutlet: { network.open($0) { desk.maySend } },
                 openInlet: network.listen, openSearch: network.search,
                 flows: { _, _ in card.isOpen },
-                delay: { _, wanted in wanted }, desk: desk))
+                delay: { _, wanted in wanted }, desk: desk),
+            // Its scenes should stay as they are.
+            heals: false)
     }
 }
 
 /// Everything that a window can show, for `--demo`.
 public enum PretendedScene: String, CaseIterable, Sendable {
     case green, yellow, checking
+    /// Something should work and does not.
+    case reconnecting, gaveUp
     case cardNotInstalled, cardNotLoaded, microphoneQuestion, microphoneDenied, cardFails
     case noInterface, noCable, wiFi, networkNotPermitted, portTaken, networkFails, addressTaken
 
@@ -64,7 +68,7 @@ public enum PretendedScene: String, CaseIterable, Sendable {
             content.clock = self == .yellow ? nil : PretendedNetwork.clock
             content.taken =
                 self == .addressTaken ? [IPv4.number("239.69.10.1")!: IPv4.number("192.0.2.77")!] : [:]
-            content.listensFor = self == .checking ? 3600 * FrameTime.second : FrameTime.second / 2
+            content.listensFor = [.checking, .reconnecting, .gaveUp].contains(self) ? 3600 * FrameTime.second : FrameTime.second / 2
         }
         card.change { content in
             content.isInstalled = self != .cardNotInstalled

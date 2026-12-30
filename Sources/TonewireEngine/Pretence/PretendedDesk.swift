@@ -21,6 +21,7 @@ public final class PretendedDesk: ClockDesk, NetworkDesk, EngineDesk {
         var wantsToSend = false
         /// What somebody has said with «Done», and has not come true yet.
         var approval: Approval?
+        var asksFirst = true
         var failsToStore = false
 
         // The clocks.
@@ -34,6 +35,12 @@ public final class PretendedDesk: ClockDesk, NetworkDesk, EngineDesk {
         var measuresFor: Int64 = 0
         var measuresSince: Int64 = 0
         var wasRefused = false
+
+        /// Another program has the ports.
+        var isBlocked = false
+        /// Messages of a clock arrive, but it is not followed until somebody begins anew.
+        var isDeaf = false
+        var clockOpenings = 0
 
         // What the engine does with it.
         var interfaces: [String?] = []
@@ -132,6 +139,11 @@ public final class PretendedDesk: ClockDesk, NetworkDesk, EngineDesk {
         }
     }
 
+    public var asksFirst: Bool {
+        get { now.asksFirst }
+        set { change { $0.asksFirst = newValue } }
+    }
+
     public func takeStoreFailure() -> Bool {
         content.withLock { content in
             defer { content.failsToStore = false }
@@ -179,9 +191,10 @@ public final class PretendedDesk: ClockDesk, NetworkDesk, EngineDesk {
         // Whoever sends must have allowed that first.
         let mayGive = !now.wantsToSend || now.network?.sends == true
         return ClockStatus(
-            source: now.hasOther ? .network : isThere && !isMeasuring ? .device : .computer,
+            source: now.hasOther && !now.isBlocked ? .network : isThere && !isMeasuring ? .device : .computer,
             device: now.followed == nil ? .none : !isThere ? .missing : isMeasuring ? .measuring : .fine,
-            giving: !isGiving ? .off : !mayGive ? .impossible : now.hasOther ? .notNeeded : .giving)
+            giving: !isGiving ? .off : !mayGive ? .impossible : now.hasOther ? .notNeeded : .giving,
+            isBlocked: now.isBlocked)
     }
 
     // MARK: - For the engine
@@ -198,6 +211,19 @@ public final class PretendedDesk: ClockDesk, NetworkDesk, EngineDesk {
     }
     func lacksAddress(at _: Int64) -> Bool { now.lacksAddress }
     func lead(at _: Int64) -> CardSteering.Source? { now.lead }
+
+    var address: UInt32? { now.network == nil ? nil : 0xC000_020A }
+    var clock: NetworkClock.Status {
+        let now = now
+        return now.isBlocked ? .problem(.portTaken)
+            : now.hasOther && !now.isDeaf ? .following(PretendedNetwork.clock) : .searching
+    }
+    /// The pretended time of a test is not known here.
+    var clockHeard: Int64? { now.hasOther && !now.isBlocked ? .max : nil }
+    func reopenClock() { content.withLock { ($0.clockOpenings, $0.isDeaf) = ($0.clockOpenings + 1, false) } }
+
+    /// Another program is in the way of the clock.
+    public func blockClock() { change { $0.isBlocked = true } }
 }
 
 extension PretendedDesk.Content {
@@ -209,7 +235,7 @@ extension PretendedDesk.Content {
         return switch network.sends {
         case true?: .allowed(network)
         case false?: .refused(network)
-        case nil: .asking(network)
+        case nil: asksFirst ? .asking(network) : .allowed(network)
         }
     }
 

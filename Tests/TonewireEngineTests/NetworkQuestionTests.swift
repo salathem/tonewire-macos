@@ -77,6 +77,56 @@ extension RoundTripTests {
         #expect(ears.count == 0 && one.engine.report.light == .off)
     }
 
+    /// The computer first, and the console with its clock last. For the rules, time passes forty times faster.
+    @Test("In every order of switching on: in the end it sends in the time of the network, by itself",
+        arguments: [true, false])
+    func switchingOn(asksFirst: Bool) throws {
+        let home = LoopbackNetwork()
+        let memory = Memory()
+        let before = try Computer(home, "Here", group: 1, channels: 2, desk: home.desk(store: memory.store))
+        #expect(until { before.desk?.answer(sends: true) == true } && until { memory.now.count == 1 })
+        before.end()
+        home.close()
+        var random = SystemRandomNumberGenerator()
+        for round in 0..<6 {
+            let network = LoopbackNetwork()
+            network.speed.store(40, ordering: .relaxed)
+            network.unplugAdapter()
+            network.routerState.withLock { $0 = .silent }
+            let ports = network.takeClockPorts()
+            let ears = Ears(network, 1)
+            let desk = network.desk(asksFirst ? memory.now : [])
+            desk.asksFirst = asksFirst
+            let one = try Computer(network, "Here", group: 1, channels: 2, desk: desk)
+            one.card.change { ($0.isLoaded, $0.permission, $0.answer) = (false, .undecided, nil) }
+            defer {
+                one.end()
+                ears.stop()
+                network.close()
+            }
+            // First as it was reported, and then in any order. The router answers after more than a minute.
+            var events: [() -> Void] = [
+                { one.card.change { ($0.isLoaded, $0.permission) = (true, .granted) } },
+                { ports.forEach { close($0) } },
+                { network.plugIn(address("169.254.7.7")); usleep(400_000); network.plugIn() },
+                { usleep(1_800_000); network.routerState.withLock { $0 = round % 2 == 0 ? .known : .heard } },
+                { network.startClock() },
+            ]
+            if round > 1 { events.shuffle(using: &random) }
+            for event in events {
+                event()
+                usleep(.random(in: 0...500_000))
+                // Never before it is certain that this is the network where it is allowed.
+                if asksFirst, network.routerState.withLock({ $0 == .silent }) { #expect(ears.count == 0) }
+            }
+            let sends = until(20) {
+                one.engine.report.light == .green && ears.hearsSound
+                    && one.engine.report.descriptions.first?.text.contains("ts-refclk:ptp=") == true
+            }
+            #expect(sends, "\(round): \(one.engine.report.light)")
+        }
+    }
+
     @Test(
         "Between two networks, ten times: always the right answer, and never a packet in the wrong one"
     )

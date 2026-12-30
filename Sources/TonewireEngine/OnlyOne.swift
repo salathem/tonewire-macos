@@ -89,14 +89,14 @@ public final class OnlyOne: Sendable {
 
     /// Somebody else, whom `start` starts, should be the one from now on, with its window open. `false`:
     /// nobody has come, and this one is still the only one.
-    public func leave(to start: () -> Bool, patience: Double = 5) -> Bool {
-        release(hasWindow: true)
+    public func leave(to start: () -> Bool, hasWindow: Bool = true, patience: Double = 5) -> Bool {
+        release(hasWindow: hasWindow)
         let began = ContinuousClock.now
         if start() {
             while ContinuousClock.now - began < .seconds(patience) {
                 usleep(100_000)
                 guard lock() != nil else { return true }
-                release(hasWindow: true)
+                release(hasWindow: hasWindow)
             }
         }
         return lock() == nil

@@ -60,6 +60,8 @@ public final class NetworkClock: Sendable {
         /// The last ones, with their numbers.
         let names = Mutex<[(number: Int, name: PTPClock)]>([])
         let joins = Atomic(0)
+        /// When a clock last said anything. 0: never.
+        let heard = Atomic<Int64>(0)
     }
 
     private static let lookAgainAfter = FrameTime.second / 2
@@ -117,6 +119,13 @@ public final class NetworkClock: Sendable {
     }
 
     public var status: Status { shared.status.withLock(\.self) }
+
+    /// When any clock last said something, on the `HostClock`. If it is not followed all the same, something
+    /// is wrong. `nil`: never.
+    public var lastHeard: Int64? {
+        let heard = shared.heard.load(ordering: .relaxed)
+        return heard > 0 ? heard : nil
+    }
 
     // MARK: - For a sender
 
@@ -203,6 +212,7 @@ public final class NetworkClock: Sendable {
                     }
                 }
             }
+            if let last = listener.lastHeard { shared.heard.store(last, ordering: .relaxed) }
             tell(&followed, listener.followed(at: HostClock.now), problem, search, shared)
         }
     }

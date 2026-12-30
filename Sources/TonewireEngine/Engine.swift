@@ -36,6 +36,24 @@ public final class Engine: Sendable {
         var search: (any StreamSearch)?
         var inlet: (any StreamInlet)?
         var isRunning = false
+        // For the healer.
+        var situation = Healer.Situation()
+        var healing = Healer.State.calm
+        /// What the worker should begin anew. It does that before its next step.
+        var reopens: Set<Healer.Part> = []
+        var restarts = false
+        var sight = Chronicle.Sight()
+    }
+
+    /// Only the queue of the healer uses it.
+    private final class Care: Sendable {
+        // Data races: everything in here runs on one queue, one after the other.
+        nonisolated(unsafe) var healer: Healer
+        nonisolated(unsafe) var chronicle = Chronicle()
+        nonisolated(unsafe) var timer: (any DispatchSourceTimer)?
+        let queue = DispatchQueue(label: "org.tonewire.healer", qos: .userInitiated)
+
+        init(_ healer: Healer) { self.healer = healer }
     }
 
     /// If one step takes longer, the audio system hangs.
@@ -52,6 +70,9 @@ public final class Engine: Sendable {
     private let changing = Mutex(())
     private let hasNews = Atomic(false)
     private let isStopping = Atomic(false)
+    /// `nil`: nothing begins anew by itself, for example in a demo.
+    private let care: Care?
+    private let diary: Diary?
     private let alarm = DispatchSemaphore(value: 0)
     private let finished = DispatchSemaphore(value: 0)
     /// There was a setup, but nobody can read it.
@@ -61,19 +82,23 @@ public final class Engine: Sendable {
 
     /// The real one. It opens no card and sends nothing until `start` is called, and until somebody has set
     /// it up. The window needs the desk and the cue too, so both come from outside.
-    public convenience init(store: SetupStore = .usual, desk: SystemDesk, cue: SystemCue) {
+    public convenience init(
+        store: SetupStore = .usual, desk: SystemDesk, cue: SystemCue, diary: Diary? = nil
+    ) {
         self.init(
             store,
             Worker.Parts(
                 card: TonewireCard(), openOutlet: { NetworkOutlet(interface: $0, desk) },
                 openInlet: { NetworkInlet(interface: $0, into: $1, through: cue.tap($1)) },
                 openSearch: { NetworkSearch(interface: $0) }, desk: desk,
-                tap: { cue.tap($0, slot: $1) }))
+                tap: { cue.tap($0, slot: $1) }), diary: diary)
     }
 
-    init(_ store: SetupStore, _ parts: Worker.Parts) {
+    init(_ store: SetupStore, _ parts: Worker.Parts, heals: Bool = true, diary: Diary? = nil) {
         self.store = store
         self.parts = parts
+        care = heals ? Care(Healer()) : nil
+        self.diary = diary
         let (setup, incoming) = (store.load(), store.loadIncoming())
         hasLostSetup = setup == .unreadable
         hasLostIncoming = incoming == .unreadable
@@ -94,6 +119,7 @@ public final class Engine: Sendable {
         thread.name = "Tonewire engine"
         thread.qualityOfService = .userInitiated
         thread.start()
+        beginCare()
     }
 
     /// Fades out, says goodbye and closes the card. Returns when that is done, after about a third of a
@@ -104,6 +130,7 @@ public final class Engine: Sendable {
             return content.isRunning
         }) else { return }
         isStopping.store(true, ordering: .relaxed)
+        care?.queue.sync { care?.timer?.cancel() }
         alarm.signal()
         if finished.wait(timeout: .now() + 2) == .timedOut {
             // The audio system hangs. The others should know all the same that nothing more comes.
@@ -130,7 +157,23 @@ public final class Engine: Sendable {
             if let began = content.began, HostClock.now - began > Self.hangsAfter {
                 report.light = .orange(.audioSystemHangs)
             }
+            report.light = Self.light(report.light, content.healing)
             return report
+        }
+    }
+
+    /// While something begins anew, nobody has to do anything. After that, whoever only waits would wait for
+    /// ever.
+    static func light(_ light: Light, _ healing: Healer.State) -> Light {
+        guard case .orange(let reason) = light else { return light }
+        let canHeal: Bool = switch reason {
+        case .cardFails, .cardNotLoaded, .network(.system), .network(.portTaken): true
+        default: false
+        }
+        return switch healing {
+        case .calm: light
+        case .reconnecting: reason.isWaiting || canHeal ? .orange(.reconnecting) : light
+        case .gaveUp: reason.isWaiting ? .orange(.gaveUp) : light
         }
     }
 
@@ -241,7 +284,7 @@ public final class Engine: Sendable {
     // MARK: - The thread
 
     private func run() {
-        let worker = Worker(parts, lastVersion: store.lastVersion, listeners)
+        var worker = Worker(parts, lastVersion: store.lastVersion, listeners)
         parts.card.watch { [weak self] in
             self?.hasNews.store(true, ordering: .relaxed)
             self?.alarm.signal()
@@ -249,9 +292,17 @@ public final class Engine: Sendable {
         parts.desk.watch { [weak self] in self?.alarm.signal() }
         var (light, isCardLed) = (nil as Light?, false)
         while !isStopping.load(ordering: .relaxed) {
-            let wish = shared.withLock { content in
+            let (wish, reopens, restarts) = shared.withLock { content in
+                defer { (content.reopens, content.restarts) = ([], false) }
                 content.began = HostClock.now
-                return content.wish
+                return (content.wish, content.reopens, content.restarts)
+            }
+            if restarts {
+                worker.stop()
+                usleep(Self.goodbye)
+                worker = Worker(parts, lastVersion: store.lastVersion, listeners)
+            } else {
+                for part in reopens { worker.reopen(part) }
             }
             let hasNews = hasNews.exchange(false, ordering: .relaxed)
             let report = worker.step(at: HostClock.now, asleep: Self.asleep, wish, hasNews: hasNews)
@@ -262,6 +313,8 @@ public final class Engine: Sendable {
                 content.outlet = worker.sending?.outlet
                 content.search = worker.listening?.search
                 content.inlet = worker.listening?.inlet
+                content.situation = worker.situation
+                content.sight = sight(report, worker)
             }
             if report.isCardLed != isCardLed {
                 isCardLed = report.isCardLed
@@ -279,6 +332,79 @@ public final class Engine: Sendable {
         worker.stop()
         usleep(Self.goodbye)
         finished.signal()
+    }
+
+    // MARK: - Healing
+
+    /// On a queue of its own: perhaps it is the worker that hangs.
+    private func beginCare() {
+        guard let care else { return }
+        let timer = DispatchSource.makeTimerSource(queue: care.queue)
+        timer.schedule(deadline: .now() + 1, repeating: 1, leeway: .milliseconds(100))
+        timer.setEventHandler { [weak self] in self?.look(after: care) }
+        care.timer = timer
+        timer.resume()
+    }
+
+    private func look(after care: Care) {
+        let now = HostClock.now
+        var (situation, sight, began) = shared.withLock { ($0.situation, $0.sight, $0.began) }
+        if let began, now - began > Self.hangsAfter {
+            // Nobody knows how the parts are, and nothing in this program can do anything about it.
+            situation = Healer.Situation()
+            sight.light = .orange(.audioSystemHangs)
+        }
+        for line in care.chronicle.note(sight, at: now) { diary?.write(line) }
+        let step = care.healer.step(situation, at: now)
+        let state = care.healer.state
+        let before = shared.withLock { content in
+            defer { content.healing = state }
+            return content.healing
+        }
+        if state != before, state != .reconnecting {
+            diary?.write(state == .calm ? "Healed" : "Nothing has helped so far. It goes on trying, but seldom")
+        }
+        guard let step else { return }
+        perform(step, why: Chronicle.reason(sight.light))
+    }
+
+    private func perform(_ step: Healer.Step, why: String) {
+        switch step {
+        case .reopen(let part):
+            note("Begins anew: \(part). Reason: \(why)")
+            shared.withLock { _ = $0.reopens.insert(part) }
+            alarm.signal()
+        case .restartEngine(let part):
+            note("Begins anew: the whole engine, because of \(part). Reason: \(why)")
+            shared.withLock { $0.restarts = true }
+            alarm.signal()
+        }
+    }
+
+    #if DEMO
+    /// As if something had not worked for a while.
+    public func pretendTrouble(isOver: Bool) {
+        shared.withLock { $0.healing = isOver ? .gaveUp : .reconnecting }
+    }
+    #endif
+
+    private func note(_ text: String) {
+        diary?.write(text)
+        Self.log.notice("\(text, privacy: .public)")
+    }
+
+    private func sight(_ report: Report, _ worker: Worker) -> Chronicle.Sight {
+        var sight = Chronicle.Sight()
+        (sight.interface, sight.asksFirst) = (report.setup?.interface, parts.desk.asksFirst)
+        (sight.address, sight.clock) = (parts.desk.address, parts.desk.clock)
+        (sight.place, sight.light, sight.isSending) = (report.place, report.light, report.isSending)
+        (sight.hasCard, sight.dropouts) = (report.cardName != nil, worker.dropouts)
+        sight.cannotAnnounce = worker.cannotAnnounce
+        for one in report.incoming {
+            let address = "\(IPv4.text(one.stream.group)):\(one.stream.port)"
+            sight.incoming[one.stream.slot] = (address, one.state)
+        }
+        return sight
     }
 
     /// What the worker finds out, and what has to be stored.

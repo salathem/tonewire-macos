@@ -20,6 +20,8 @@ public final class PretendedNetwork: Sendable {
         var lostClock: PTPClock?
         /// Of every stream that goes out.
         var gaps = SendingGaps()
+        /// They say that they send, but nothing goes out.
+        var isStill = false
         /// How long it listens before it sends.
         var listensFor = 12 * FrameTime.second
         /// What others announce.
@@ -121,7 +123,7 @@ public final class PretendedNetwork: Sendable {
                 }
                 for i in lines.indices { Self.goOn(&lines[i], network, now) }
                 return Dictionary(
-                    uniqueKeysWithValues: lines.map { ($0.stream.id, Self.status($0, network)) })
+                    uniqueKeysWithValues: lines.map { ($0.stream.id, Self.status($0, network, now)) })
             }
         }
 
@@ -131,7 +133,7 @@ public final class PretendedNetwork: Sendable {
             if now - line.since >= network.listensFor { line.isSending = true }
         }
 
-        private static func status(_ line: Line, _ network: Content) -> SendingStatus {
+        private static func status(_ line: Line, _ network: Content, _ now: Int64) -> SendingStatus {
             guard let target = line.stream.target else { return SendingStatus(state: .targetNotAllowed) }
             if let problem = network.problem { return SendingStatus(state: .problem(problem)) }
             guard line.isSending else {
@@ -146,7 +148,8 @@ public final class PretendedNetwork: Sendable {
             let pace: SendingPace = network.clock.map(SendingPace.network)
                 ?? network.lostClock.map(SendingPace.networkLost) ?? .own
             return SendingStatus(
-                state: .sending, announcement: announcement, pace: pace, gaps: network.gaps)
+                state: .sending, announcement: announcement, pace: pace, gaps: network.gaps,
+                packets: network.isStill ? 0 : Int(now / FrameTime.millisecond))
         }
     }
 

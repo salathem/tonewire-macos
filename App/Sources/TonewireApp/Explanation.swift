@@ -33,6 +33,8 @@ struct Explanation: Equatable {
                 case .preparing: say(.preparingTitle, .preparingText)
                 case .checkingAddress: say(.checkingAddressTitle, .checkingAddressText)
                 case .checkingStreams: say(.checkingStreamsTitle, .checkingStreamsText)
+                case .reconnecting: say(.reconnectingTitle, .reconnectingText)
+                case .gaveUp: say(.gaveUpTitle, .gaveUpText)
                 case .recognisingNetwork: say(.recognisingTitle, .recognisingText)
                 case .unknownNetwork: say(.askTitle, .askText)
                 case .noNetworkAddress: say(.noAddressTitle, .noAddressText)

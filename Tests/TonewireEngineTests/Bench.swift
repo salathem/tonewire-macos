@@ -15,7 +15,8 @@ final class Bench {
     let card = PretendedCard()
     let desk = PretendedDesk()
     let network: PretendedNetwork
-    let worker: Worker
+    private(set) var worker: Worker
+    private let makeWorker: () -> Worker
     /// In steps of a quarter of a second, like the real engine.
     private static let step = FrameTime.second / 4
     private let time: Clock
@@ -51,11 +52,14 @@ final class Bench {
             card: card, openOutlet: { network.open($0) { desk.maySend } },
             openInlet: network.listen, openSearch: network.search,
             flows: { [card] _, _ in card.isOpen }, neededDriver: 1, desk: desk)
-        worker = Worker(
-            parts,
-            Worker.Listeners(
-                announced: { list.all.append($0) }, named: { [rename] _ in rename.value = 0 },
-                followed: { list.followed.append(($0, $1)) }))
+        makeWorker = { [rename] in
+            Worker(
+                parts,
+                Worker.Listeners(
+                    announced: { list.all.append($0) }, named: { _ in rename.value = 0 },
+                    followed: { list.followed.append(($0, $1)) }))
+        }
+        worker = makeWorker()
         self.list = list
         card.watch { [news] in news.value = 1 }
     }
@@ -83,6 +87,11 @@ final class Bench {
             look()
             each()
         }
+    }
+
+    func restartEngine() {
+        worker.stop()
+        worker = makeWorker()
     }
 
     func look() {

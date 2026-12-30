@@ -100,6 +100,14 @@ final class Worker {
     private var isRefused = false
     /// The last light that was not orange, and when.
     private var lastGood: (light: Light, time: Int64)?
+    /// How everything is, for the `Healer`.
+    private(set) var situation = Healer.Situation()
+    /// How many packets of our own streams have gone out, and when there was the last new one.
+    private var packets: (count: Int, time: Int64)?
+    /// Our streams go out, but nobody can find them.
+    private(set) var cannotAnnounce = false
+    /// How often sound was missing while it went from the card into the network.
+    var dropouts: Int { sending?.toNetwork.status.dropouts ?? 0 }
 
     init(_ parts: Parts, lastVersion: UInt64 = 0, _ listeners: Listeners = Listeners()) {
         self.parts = parts
@@ -130,23 +138,36 @@ final class Worker {
             looked = now
             state = card.look()
         }
-        guard let setup, let listening else { return describeCard(Report(light: .orange(.notSetUp))) }
+        guard let setup, let listening else {
+            situation = Healer.Situation()
+            return describeCard(Report(light: .orange(.notSetUp)))
+        }
 
         let reason = prepareCard(setup, wish.mayRename, at: now)
         var report = describeCard(Report(light: .green, setup: setup))
         (report.place, report.lacksAddress) = (parts.desk.place, parts.desk.lacksAddress(at: now))
-        report.incoming = listening.reports(card: playIncoming(listening, reason, at: now), at: now)
-            .map { Self.withAddress($0, report) }
+        let inputs = playIncoming(listening, reason, at: now)
+        report.incoming = listening.reports(card: inputs, at: now).map { Self.withAddress($0, report) }
         if looks { listening.follow(at: now, listeners.followed) }
         isRefused = if case .refused? = report.place { true } else { false }
+        var parts: [Healer.Part: Healer.Condition] = [
+            .clock: clock(at: now), .receiving: listening.condition(report.incoming, at: now),
+        ]
+        let outputs = sending.flatMap { isRefused ? nil : reason ?? takeSound($0, at: now) }
+        parts[.card] = condition(ofCard: outputs, inputs, report)
         if let sending, !isRefused {
-            send(sending, setup, reason ?? takeSound(sending, at: now), &report, at: now)
+            parts[.sending] = send(sending, setup, outputs, &report, at: now)
         } else {
             // Nobody wants the sound, so nobody takes it.
             toNetwork.close(card)
             report.light = sending != nil && report.incoming.isEmpty
                 ? .off : light(first([reason] + Self.reasons(report.incoming)), .green, at: now)
         }
+        parts[.network] = network(setup, report)
+        let goesOut = parts[.sending] == .fine && outputs == nil
+        situation = Healer.Situation(
+            parts: parts, isUseful: goesOut || report.incoming.contains { $0.state.isFine || $0.state.isPlaying },
+            marks: marks(report, asleep))
         report.isCardLed = lead(at: now)
         if report.isCardOutdated, case .orange(.cardFails) = report.light {
             report.light = .orange(.cardOutdated)
@@ -165,7 +186,7 @@ final class Worker {
     private func describeCard(_ report: Report) -> Report {
         var report = report
         report.hasCard = state.isInstalled
-        report.cardName = state.driver?.name
+        (report.cardName, report.cardVersion) = (state.driver?.name, state.driver?.version)
         report.isCardOutdated = state.driver?.version.map { $0 < parts.neededDriver } ?? false
         report.programs = state.programs
         return report
@@ -224,7 +245,7 @@ final class Worker {
         toNetwork.close(card)
         toNetwork.startOver()
         sending?.outlet.stop()
-        (lostClockSince, stuckSince, lastGood) = (nil, nil, nil)
+        (lostClockSince, stuckSince, lastGood, packets) = (nil, nil, nil, nil)
         sending = setup.flatMap { $0.sends ? Sending($0, lastVersion: lastVersion, parts) : nil }
     }
 
@@ -348,10 +369,11 @@ final class Worker {
 
     private func send(
         _ sending: Sending, _ setup: Setup, _ cardReason: Reason?, _ report: inout Report, at now: Int64
-    ) {
+    ) -> Healer.Condition {
         let statuses = sending.outlet.status
         let all = sending.streams.map { statuses[$0.id] }
         noteVersions(all)
+        cannotAnnounce = all.contains { $0?.announcementProblem != nil }
         // The card first: without it nothing helps.
         let reason = first([cardReason] + all.map { Self.reason($0, report) })
             ?? (parts.flows(sending.toNetwork, now) ? nil : .preparing)
@@ -367,6 +389,7 @@ final class Worker {
             status?.announcement.map { Report.Description(name: setup.streamName(slot), text: $0.sdp) }
         }
         renewIfStuck(all, reason, at: now)
+        return condition(of: all, report, at: now)
     }
 
     /// One thread sends all streams, so all of them have the same pauses. But every one loses packets of its
@@ -446,6 +469,112 @@ final class Worker {
         let since = stuckSince ?? now
         stuckSince = since
         if now - since >= Self.stuckPatience { beginSending() }
+    }
+
+    // MARK: - For the healer
+
+    /// Begins this part anew, and leaves all others alone.
+    func reopen(_ part: Healer.Part) {
+        switch part {
+        case .card:
+            // Only the side that does not work.
+            if toNetwork.isFailing { toNetwork.close(card) }
+            if fromNetwork.isFailing { fromNetwork.close(card) }
+            toNetwork.startOver()
+            fromNetwork.startOver()
+            configuring.startOver()
+            looked = nil
+        case .sending: beginSending()
+        case .clock: parts.desk.reopenClock()
+        case .receiving: listening?.reopen()
+        case .network:
+            guard let setup else { return }
+            parts.desk.use(nil)
+            parts.desk.use(setup.interface)
+            // Its permit came from there.
+            beginSending()
+        }
+    }
+
+    private static let second = FrameTime.second
+
+    /// Without an address, or if somebody has to answer, there is nothing to begin anew.
+    private func network(_ setup: Setup, _ report: Report) -> Healer.Condition {
+        guard setup.sends else { return .resting }
+        return switch report.place {
+        case .allowed: .fine
+        case .asking, .refused, .nowhere: .resting
+        // If a router does not answer, that takes a minute.
+        case .recognising where report.isSending: .fine
+        case .recognising: report.lacksAddress ? .resting : .missing(patience: 90 * Self.second)
+        // Only a test has no desk.
+        case nil: parts.desk is NoDesk ? .resting : .missing(patience: 15 * Self.second)
+        }
+    }
+
+    /// If there is no clock at all, nothing is wrong with ours.
+    private func clock(at now: Int64) -> Healer.Condition {
+        let isThere = parts.desk.clockHeard.map { now - $0 < 5 * Self.second } ?? false
+        return switch parts.desk.clock {
+        case .following: .fine
+        case .searching, .lost: isThere ? .missing(patience: 15 * Self.second) : .resting
+        // It tries that again every two seconds, and only the other program can change it.
+        case .problem(.portTaken), .problem(.noInterface), .problem(.noAddress): .resting
+        case .problem: .missing(patience: 10 * Self.second)
+        }
+    }
+
+    /// Both ways through it.
+    private func condition(ofCard outputs: Reason?, _ inputs: Reason?, _ report: Report) -> Healer.Condition {
+        let reasons = [outputs, inputs].compactMap(\.self)
+        let isWanted = sending != nil && !isRefused || listening?.isNeeded == true
+        guard isWanted, !reasons.isEmpty else { return isWanted ? .fine : .resting }
+        if report.isCardOutdated { return .resting }
+        let hasToAct = reasons.contains {
+            [.cardNotInstalled, .microphoneQuestion, .microphoneDenied].contains($0)
+        }
+        // Right after a start the audio system may take a while.
+        return hasToAct ? .resting : .missing(patience: (state.driver == nil ? 30 : 15) * Self.second)
+    }
+
+    /// Where sound may go out, packets have to go out.
+    private func condition(of all: [SendingStatus?], _ report: Report, at now: Int64) -> Healer.Condition {
+        let count = all.reduce(0) { $0 + ($1?.packets ?? 0) }
+        if packets?.count != count { packets = (count, now) }
+        // Without a desk everything is allowed.
+        switch report.place {
+        case .allowed, nil: break
+        // If nobody has to be asked, it may already send.
+        case .recognising where !all.contains { $0?.state == .notAllowed }: break
+        case .asking, .refused, .recognising, .nowhere: return .resting
+        }
+        var condition = Healer.Condition.fine
+        for status in all {
+            switch status?.state {
+            case .sending: break
+            // Somebody has to decide, or to do something.
+            case .taken, .targetNotAllowed, .problem(.notPermitted), .problem(.wiFi): return .resting
+            // Twelve seconds, and after a failure it tries again after two.
+            case .listening: condition = .missing(patience: 30 * Self.second)
+            case nil, .notAllowed, .problem:
+                if condition == .fine { condition = .missing(patience: 10 * Self.second) }
+            }
+        }
+        let isStill = now - (packets?.time ?? now) >= 3 * Self.second
+        return condition == .fine && isStill ? .missing(patience: 5 * Self.second) : condition
+    }
+
+    private func marks(_ report: Report, _ asleep: Int64) -> Set<Healer.Mark> {
+        var marks: Set<Healer.Mark> = [.awake(asleep / (2 * Self.second))]
+        if let address = parts.desk.address { marks.insert(.address(address)) }
+        switch report.place {
+        case .allowed(let one), .asking(let one), .refused(let one): marks.insert(.network(one.id))
+        case nil, .recognising, .nowhere: break
+        }
+        if parts.desk.clockHeard != nil, case .following = parts.desk.clock { marks.insert(.clock) }
+        if state.driver != nil { marks.insert(.card) }
+        if !state.programs.isEmpty { marks.insert(.program) }
+        return marks
     }
 
     // MARK: - The light

@@ -30,6 +30,9 @@ struct CardLine {
 
     mutating func startOver() { opening = Retry() }
 
+    /// It is open, but gives or takes nothing.
+    var isFailing: Bool { isOpen && opening.failures > 0 }
+
     func opensNow(at now: Int64) -> Bool { !isOpen && opening.isDue(at: now) }
 
     mutating func close(_ card: any SoundCard) {

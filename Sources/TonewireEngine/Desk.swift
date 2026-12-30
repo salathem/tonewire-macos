@@ -41,6 +41,8 @@ public protocol NetworkDesk: AnyObject, Sendable {
     func approve(_ approval: Approval, on interface: String)
     /// Somebody has edited the list.
     func replace(_ networks: [KnownNetwork])
+    /// `false`: this computer sends in every network at once, unless somebody has said no there.
+    var asksFirst: Bool { get set }
     /// Once `true` if an answer could not be stored. It only counts until the app ends then.
     func takeStoreFailure() -> Bool
 }
@@ -81,9 +83,13 @@ public struct ClockStatus: Equatable, Sendable {
     public var source: Source
     public var device: Device
     public var giving: Giving
+    /// Another program has the ports of the network clock for itself alone, so nobody can listen to it.
+    public var isBlocked: Bool
 
-    public init(source: Source = .computer, device: Device = .none, giving: Giving = .off) {
-        (self.source, self.device, self.giving) = (source, device, giving)
+    public init(
+        source: Source = .computer, device: Device = .none, giving: Giving = .off, isBlocked: Bool = false
+    ) {
+        (self.source, self.device, self.giving, self.isBlocked) = (source, device, giving, isBlocked)
     }
 }
 
@@ -102,6 +108,15 @@ protocol EngineDesk: Sendable {
     func lacksAddress(at now: Int64) -> Bool
     /// What our card should follow. `nil`: everything runs with this computer, so nobody touches the card.
     func lead(at now: Int64) -> CardSteering.Source?
+
+    var asksFirst: Bool { get }
+    /// Our own address there. `nil`: there is none.
+    var address: UInt32? { get }
+    var clock: NetworkClock.Status { get }
+    /// When any clock last said something. `nil`: never.
+    var clockHeard: Int64? { get }
+    /// The clock begins anew. Nobody hears that.
+    func reopenClock()
 }
 
 /// There is only the clock of this computer, and nobody says anything about a network.
@@ -113,4 +128,9 @@ struct NoDesk: EngineDesk {
     var place: NetworkWatch.Status? { nil }
     func lacksAddress(at _: Int64) -> Bool { false }
     func lead(at _: Int64) -> CardSteering.Source? { nil }
+    var asksFirst: Bool { true }
+    var address: UInt32? { nil }
+    var clock: NetworkClock.Status { .searching }
+    var clockHeard: Int64? { nil }
+    func reopenClock() {}
 }

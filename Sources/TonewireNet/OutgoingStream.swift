@@ -43,6 +43,8 @@ final class OutgoingStream: Sendable {
     private let longestStall = Atomic<Int64>(0)
     private let leftOut = Atomic(0)
     private let refused = Atomic(0)
+    /// So many packets are on their way.
+    let packets = Atomic(0)
 
     // Only the real-time thread uses these.
     private nonisolated(unsafe) let packet: UnsafeMutableRawBufferPointer
@@ -173,6 +175,7 @@ final class OutgoingStream: Sendable {
     /// If the system had no room for it, the packet is gone, but it has used its number. So whoever listens
     /// notices that it is missing.
     func noteResult(_ number: Int32) {
+        if number == 0 { packets.add(1, ordering: .relaxed) }
         if number == ENOBUFS || number == EAGAIN { refused.add(1, ordering: .relaxed) }
         error.store(number, ordering: .relaxed)
     }

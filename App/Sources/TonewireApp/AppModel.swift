@@ -101,11 +101,17 @@ import TonewireNet
     /// What is outside of the app. Whoever only pretends must not change it.
     @ObservationIgnored private let pasteboard: NSPasteboard
     @ObservationIgnored private let show: (URL) -> Void
+    @ObservationIgnored var reveal: (URL) -> Void = { file in
+        let isThere = FileManager.default.fileExists(atPath: file.path(percentEncoded: false))
+        NSWorkspace.shared.activateFileViewerSelecting([isThere ? file : file.deletingLastPathComponent()])
+    }
     @ObservationIgnored private let names = ProgramNames()
     @ObservationIgnored private var isSearching = false
     @ObservationIgnored private var sinceReport = 0.0
     @ObservationIgnored private let cue: (any Cue)?
     @ObservationIgnored private let desk: (any ClockDesk & NetworkDesk)?
+    /// `nil`: nobody writes anything down.
+    @ObservationIgnored let diary: Diary?
     @ObservationIgnored private var sinceCueHint = 0.0
     private static let hintTime = 5.0
     @ObservationIgnored private var sincePress = 0.0
@@ -114,7 +120,7 @@ import TonewireNet
 
     init(
         _ engine: Engine, login: any LoginItem, memory: any AppMemory,
-        cue: (any Cue)? = nil, desk: (any ClockDesk & NetworkDesk)? = nil,
+        cue: (any Cue)? = nil, desk: (any ClockDesk & NetworkDesk)? = nil, diary: Diary? = nil,
         findInterfaces: @escaping @Sendable () -> [WiredInterface] = WiredInterface.all,
         pasteboard: NSPasteboard = .general, show: @escaping (URL) -> Void = { NSWorkspace.shared.open($0) }
     ) {
@@ -125,7 +131,7 @@ import TonewireNet
         facts = SetupFacts(report)
         sending = .sending(report, seen: Seen(), hasEverPlayed: memory.hasEverPlayed)
         receiving = .receiving(report, engine.incoming, seen: Seen(), isUnreadable: engine.hasLostIncoming)
-        (self.cue, self.desk) = (cue, desk)
+        (self.cue, self.desk, self.diary) = (cue, desk, diary)
         cueDevice = memory.cueDevice
         cueVolume = memory.cueVolume ?? CueVolume.usual
         cueDevices = cue?.devices ?? []
@@ -298,7 +304,7 @@ import TonewireNet
         }
         // As long as another clock counts, it does not matter how our own device is.
         if clock.source == .network { return Words.clockNetwork.text }
-        let own = Words.clockOwn.text
+        let own = Words.clockOwn.text + (clock.isBlocked ? " · " + Words.clockBlocked.text : "")
         let source = switch clock.device {
         case .measuring: Words.clockMeasures.with(device)
         case .missing: own + " · " + Words.clockDeviceMissing.with(device)
@@ -515,7 +521,12 @@ import TonewireNet
     }
 
     /// As long as nobody knows where we are, only the setup counts.
-    private var sendsHere: Bool { here.map { $0.sends == true } ?? true }
+    private var sendsHere: Bool {
+        switch desk?.place {
+        case .asking, .refused: false
+        default: true
+        }
+    }
 
     /// The setup would send, but in this network nobody has allowed it.
     var isOnlySilentHere: Bool { engine.setup?.sends == true && !sendsHere }
@@ -543,6 +554,16 @@ import TonewireNet
         look(after: 0)
     }
 
+    /// Whether this Mac asks before it sends in a new network. If not, it sends everywhere at once.
+    var asksFirst: Bool { desk?.asksFirst ?? true }
+
+    /// Whoever turns it off must know what that means, so ask before.
+    func change(asksFirst: Bool) {
+        memory.asksFirst = asksFirst
+        desk?.asksFirst = asksFirst
+        look(after: 0)
+    }
+
     var hasNetworks: Bool { desk?.networks.isEmpty == false }
 
     /// The one where we are comes first, then those that were seen last.
@@ -562,7 +583,11 @@ import TonewireNet
     }
 
     func finishNetworks() {
-        let ends = networkDrafts.contains { $0.isHere && $0.network.sends == true && $0.choice != .sends }
+        let ends = networkDrafts.contains { draft in
+            // If nobody has to be asked, only a «no» ends it.
+            draft.isHere && (asksFirst
+                ? draft.network.sends == true && draft.choice != .sends : draft.choice == .silent)
+        }
         if ends, report.isSending, report.isSounding || !report.programs.isEmpty {
             notice = .endsSending
         } else { applyNetworks() }
@@ -611,9 +636,31 @@ import TonewireNet
         do { try await login.renew() } catch { notice = .loginFailed }
     }
 
+    /// Of this build. It rises with every one.
     static var version: String {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""
     }
+    /// The one that people talk about.
+    static var shortVersion: String {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
+    }
+
+    // MARK: - Clicking: about Tonewire
+
+    static let site = URL(string: "https://tonewire.org")!
+    static let source = URL(string: "https://github.com/salathem/tonewire-macos")!
+
+    func open(_ url: URL) { show(url) }
+
+    /// In the Finder. If nothing is written yet, at least where it will be.
+    func showDiary() {
+        guard let diary else { return }
+        diary.finish()
+        reveal(diary.file)
+    }
+
+    /// See `LoginItem.startAgain`.
+    func startAgain() async throws { try await login.startAgain() }
 
     func openLoginSettings() {
         notice = nil

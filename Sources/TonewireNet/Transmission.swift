@@ -754,7 +754,8 @@ final class Transmission: Sendable {
             state: state(of: stream), lateness: stream.lateness.exchange(0, ordering: .relaxed),
             announcement: stream.announcement.withLock(\.self),
             announcementProblem: Self.isFailure(error) ? NetworkProblem(sending: error) : nil,
-            pace: stream.isActive ? sendingPace : .own, gaps: stream.gaps)
+            pace: stream.isActive ? sendingPace : .own, gaps: stream.gaps,
+            packets: stream.packets.load(ordering: .relaxed))
     }
 
     private var sendingPace: SendingPace {

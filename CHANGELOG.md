@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.3
+
+- **It no longer matters what is switched on first.** If macOS never says who the router of the network is, Tonewire now finds it in the table of neighbours that macOS keeps. Until now it took a network that it knew for a new one, and waited for an answer that nobody gave.
+- **If something hangs, that part begins anew by itself,** and if this does not help, the whole engine. Whatever works is never disturbed, and where somebody has to decide it does nothing.
+- "Ask first in new networks" in the menu of the icon can be turned off, for Macs that never move. Then sound goes out at once in every network, unless you have said no there.
+- "Restart Tonewire" in the same menu.
+- "About Tonewire" shows the version, the build and the version of the sound card, and leads to a log of what has happened.
+- The window says so if another program blocks the clock of the network.
+- Announcements come more evenly, every 9 to 11 seconds.
+
 ## 0.3.2
 
 - **Streams are announced every ten seconds again, also in a network with many others.** With about 40 streams it was only every 20 to 40 seconds. A mixing console that we measured drops a stream when it has not been announced for about 40 seconds, although its sound still arrives. Then it was silent for up to 8 seconds, until the next announcement.

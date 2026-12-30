@@ -31,6 +31,7 @@ public final class NetworkWatch: Sendable {
         case recognising
         /// Nobody has decided yet whether sound may go out here.
         case asking(KnownNetwork)
+        /// Somebody has allowed it here, or in every network (`asksFirst`).
         case allowed(KnownNetwork)
         case refused(KnownNetwork)
     }
@@ -45,6 +46,8 @@ public final class NetworkWatch: Sendable {
         /// How long the computer has slept since it was switched on. The clock we use stands still then.
         var slept: @Sendable () -> Int64 = { HostClock.time(ofTicks: mach_continuous_time()) - HostClock.now }
         var secondsSince1970: @Sendable () -> Int64 = { Int64(time(nil)) }
+        /// For the rules. A test can let a minute pass in a moment.
+        var now: @Sendable () -> Int64 = { HostClock.now }
     }
 
     private struct Content {
@@ -114,12 +117,25 @@ public final class NetworkWatch: Sendable {
     /// gives us one, and somebody should know. Nobody is told when time goes by, so ask again.
     public var withoutAddressSince: Int64? { content.withLock(\.withoutAddressSince) }
 
+    /// Ours, as somebody saw it last. `nil`: there is none.
+    public var address: UInt32? { content.withLock { $0.place?.address } }
+
+    /// The clock begins anew, if anybody needs it. Whoever follows it goes on at the last speed meanwhile.
+    public func reopenClock() { content.withLock { if $0.clockRuns { clock.start() } } }
+
     /// Store this whenever it has changed, and give it back the next time.
     public var networks: [KnownNetwork] { content.withLock(\.rules.networks) }
 
     public var wantsToSend: Bool {
         get { content.withLock(\.rules.wantsToSend) }
         set { change { $0.wantsToSend = newValue } }
+    }
+
+    /// `false`: sound may go out in every network at once, and nobody is asked, unless somebody has said no
+    /// there. Only for a computer that never goes elsewhere, and only if somebody has chosen that.
+    public var asksFirst: Bool {
+        get { content.withLock(\.rules.asksFirst) }
+        set { change { $0.asksFirst = newValue } }
     }
 
     /// Whether sound may go out in the network where we are now. It stays so until somebody says otherwise.
@@ -222,7 +238,7 @@ public final class NetworkWatch: Sendable {
         return switch here.sends {
         case true?: .allowed(here)
         case false?: .refused(here)
-        case nil: .asking(here)
+        case nil: content.rules.asksFirst ? .asking(here) : .allowed(here)
         }
     }
 
@@ -262,11 +278,11 @@ public final class NetworkWatch: Sendable {
             content.withoutAddressSince = content.obstacle != nil || place?.address != nil
                 ? nil : content.withoutAddressSince ?? now
             if hasSlept {
-                content.rules.wokeUp(at: now)
+                content.rules.wokeUp(at: setup.now())
                 // What the clock said before that is worth nothing any more.
                 if content.clockRuns { (content.clockRuns, _) = (false, clock.stop()) }
             }
-            content.rules.look(sighting, at: now, clock: setup.secondsSince1970())
+            content.rules.look(sighting, at: setup.now(), clock: setup.secondsSince1970())
             return publish(&content)
         }
         if hasChanged { run.changed() }

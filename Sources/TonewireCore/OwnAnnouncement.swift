@@ -46,13 +46,14 @@ public struct OwnAnnouncement: Equatable, Sendable {
     /// The session number, the first one in the `o=` line. It stays the same for ever.
     public static func session(for id: UInt64) -> UInt64 { id >> 1 }
 
-    /// How long to wait until the next announcement: ten seconds, plus or minus a random third. Only if there
+    /// How long to wait until the next announcement: ten seconds, plus or minus a random tenth. Only if there
     /// are more than a hundred announcements on the network, it is longer, so that all of them together stay
     /// near 40,000 bit/s.
     ///
     /// RFC 2974 and our first draft say 4000 bit/s. With 40 streams that was one announcement in 20 to 40
     /// seconds, and a console that had chosen the stream left its group now and then for a few seconds.
-    /// For a wired network even ten times as much is nothing.
+    /// For a wired network even ten times as much is nothing. That console forgets a stream after 40 seconds
+    /// without one, so with a tenth two may get lost in a row.
     ///
     /// `announcements`: how many there are at the moment, ours included. `bytes`: how long this one is.
     /// The others are taken to be as long, like in RFC 2974.
@@ -61,7 +62,7 @@ public struct OwnAnnouncement: Equatable, Sendable {
     ) -> Int64 {
         let bits = 8 * Int64(bytes) * Int64(announcements)
         let usual = max(10 * FrameTime.second, bits * FrameTime.second / 40_000)
-        return usual + Int64.random(in: -usual / 3...usual / 3, using: &random)
+        return usual + Int64.random(in: -usual / 10...usual / 10, using: &random)
     }
 
     /// SAP with SDP. `deletion`: the stream is gone. Then it only says which one.

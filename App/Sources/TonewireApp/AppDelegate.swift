@@ -14,6 +14,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     private let showsWindow: Bool
     private var icon: StatusIcon?
     private var window: NSWindow?
+    private var about: NSWindow?
+    private var isRestarting = false
     private var timer: Timer?
     /// Without it macOS would slow down a program without a window, and let the computer fall asleep.
     private var activity: (any NSObjectProtocol)?
@@ -77,10 +79,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         guard !hasEnded else { return }
         hasEnded = true
         model.engine.stop()
+        model.diary?.write("Tonewire ends")
+        model.diary?.finish()
         only?.release(hasWindow: window?.isVisible == true)
         #if DEMO
         says?("end")
         #endif
+    }
+
+    /// The whole program begins anew. Everything that somebody has set up or answered stays.
+    private func restart() {
+        guard !isRestarting, !hasEnded else { return }
+        isRestarting = true
+        Task {
+            // Without another one, this one goes on: better than none at all.
+            do { try await model.startAgain() } catch {
+                model.diary?.write("It could not begin anew")
+                return isRestarting = false
+            }
+            end()
+        }
+    }
+
+    /// Only asks if somebody would hear it.
+    @objc private func askToRestart() {
+        model.look(after: 0)
+        let sends = model.engine.setup?.sends != false
+        let text = sends ? Words.restartText : .restartListeningText
+        guard !model.hasSoundToLose || agrees(.restartTitle, text, .restartButton) else { return }
+        model.diary?.write("Somebody restarts Tonewire")
+        restart()
+    }
+
+    /// Turning it on again does no harm, so that asks nobody.
+    @objc private func changeAskFirst() {
+        guard !model.asksFirst || agrees(.askFirstTitle, .askFirstText, .askFirstOff) else { return }
+        model.change(asksFirst: !model.asksFirst)
+    }
+
+    /// The other button is the one for the return key: nothing should happen by mistake.
+    private func agrees(_ title: Words, _ text: Words, _ button: Words) -> Bool {
+        let alert = NSAlert()
+        (alert.messageText, alert.informativeText) = (title.text, text.text)
+        alert.addButton(withTitle: Words.cancel.text)
+        alert.addButton(withTitle: button.text)
+        NSApp.activate()
+        return alert.runModal() == .alertSecondButtonReturn
     }
 
     func applicationShouldTerminate(_: NSApplication) -> NSApplication.TerminateReply {
@@ -149,6 +193,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         look(every: window.occlusionState.contains(.visible) ? 1 / 15 : 1)
     }
 
+    /// Small, like in every Mac app.
+    @objc private func showAbout() {
+        if about == nil {
+            let new = NSWindow(contentViewController: NSHostingController(rootView: AboutView(model: model)))
+            new.title = Words.menuAbout.text
+            new.titleVisibility = .hidden
+            new.styleMask = [.titled, .closable]
+            new.titlebarAppearsTransparent = true
+            new.isReleasedWhenClosed = false
+            new.isRestorable = false
+            new.center()
+            about = new
+        }
+        model.look(after: 0)
+        about?.present()
+    }
+
     private func look(every seconds: Double) {
         timer?.invalidate()
         let new = Timer(timeInterval: seconds, repeats: true) { [weak self] _ in
@@ -168,16 +229,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
 
     // MARK: - The menus
 
-    func menuNeedsUpdate(_ menu: NSMenu) {
+    func menuNeedsUpdate(_ menu: NSMenu) { fill(menu) }
+
+    func fill(_ menu: NSMenu) {
+        func add(_ words: Words, _ action: Selector) -> NSMenuItem {
+            let item = NSMenuItem(title: words.text, action: action, keyEquivalent: "")
+            item.target = self
+            menu.addItem(item)
+            return item
+        }
         menu.removeAllItems()
         let state = NSMenuItem(title: Explanation(model.engine.report).title, action: nil, keyEquivalent: "")
         state.isEnabled = false
         menu.addItem(state)
         menu.addItem(.separator())
-        let open = NSMenuItem(title: Words.menuShow.text, action: #selector(showWindow), keyEquivalent: "")
-        open.target = self
-        menu.addItem(open)
+        _ = add(.menuShow, #selector(showWindow))
         menu.addItem(.separator())
+        add(.menuAskFirst, #selector(changeAskFirst)).state = model.asksFirst ? .on : .off
+        _ = add(.menuRestart, #selector(askToRestart))
+        menu.addItem(.separator())
+        _ = add(.menuAbout, #selector(showAbout))
         menu.addItem(
             withTitle: Words.menuQuit.text, action: #selector(NSApplication.terminate), keyEquivalent: "")
     }
@@ -196,7 +267,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             item.submenu = menu
             main.addItem(item)
         }
-        add("Tonewire", [(.menuQuit, #selector(NSApplication.terminate), "q")])
+        add("Tonewire", [
+            (.menuAbout, #selector(showAbout), ""), (.menuQuit, #selector(NSApplication.terminate), "q"),
+        ])
         add(Words.menuEdit.text, [
             (.menuUndo, Selector(("undo:")), "z"), (.menuCut, #selector(NSText.cut), "x"),
             (.menuCopy, #selector(NSText.copy(_:)), "c"), (.menuPaste, #selector(NSText.paste), "v"),

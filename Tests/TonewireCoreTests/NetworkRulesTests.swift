@@ -23,11 +23,21 @@ import TonewireTestSupport
         var knownAfter = 0.5
         /// A router whose address several devices share.
         var isShared = false
+        /// macOS never says who the router is, but from this second on it is in the table of neighbours.
+        var heardAfter: Double?
+        /// An old entry, from so many seconds before the cable went in.
+        var staleBy: Double?
 
         func sighting(after seconds: Double, routerIsOn: Bool) -> NetworkSighting {
             var one = NetworkSighting(isLinked: true, address: address(ours), mask: address(mask))
             guard let router, seconds >= expectedAfter else { return one }
             let bytes = isShared ? [0, 0, 0x5E, 0, 1, router] : [0, 0, 0x5E, 0, 0x53, router]
+            if let heardAfter {
+                let age = staleBy.map { seconds + $0 } ?? seconds - heardAfter
+                one.router = age < 0 || !routerIsOn ? .expected
+                    : .heard(hardware: hardware(bytes), address: "192.0.2.1", age: Int64(age * 1e9))
+                return one
+            }
             one.router = seconds >= knownAfter && routerIsOn
                 ? .known(hardware: hardware(bytes), address: "192.0.2.1") : .expected
             return one
@@ -377,6 +387,120 @@ import TonewireTestSupport
         #expect(!world.isAsking && world.rules.maySend)
     }
 
+    // MARK: The order in which everything is switched on
+
+    /// Reported once: the computer was on before the console and the router. After a restart of the computer
+    /// everything worked.
+    @Test("The computer first, then the router after 90 seconds: it sends, and nobody has to do anything")
+    func computerFirst() throws {
+        let world = World()
+        world.plug(into: home)
+        world.run(10)
+        _ = world.rules.answer(sends: true)
+        try world.restart()
+        // No cable, then nobody who gives an address, so it chooses one itself.
+        world.plug(into: nil)
+        world.run(10)
+        world.plug(into: Place(ours: "169.254.7.7", mask: "255.255.0.0"))
+        world.run(20)
+        #expect(world.sent.isEmpty && world.isAsking)
+        // Then its own address from last time, but the router does not answer yet.
+        var late = home
+        late.knownAfter = 60
+        world.plug(into: late)
+        world.run(59)
+        #expect(world.sent.isEmpty && world.rules.state == .recognising)
+        world.run(2)
+        #expect(world.rules.maySend && !world.isAsking)
+    }
+
+    /// In one case macOS stops asking for the hardware address of the router, and never names it.
+    @Test("macOS never names the router, but somebody has heard from it: the same network as always")
+    func heardOnly() throws {
+        let world = World()
+        world.plug(into: home)
+        world.run(10)
+        _ = world.rules.answer(sends: true)
+        let id = world.rules.here?.id
+        for seconds in [2.0, 90] {
+            try world.restart()
+            var silent = home
+            silent.heardAfter = seconds
+            world.plug(into: silent)
+            world.run(seconds + 3)
+            #expect(world.rules.here?.id == id && world.rules.maySend, "\(seconds)")
+        }
+        #expect(world.rules.networks.count(where: \.hasRouter) == 1)
+    }
+
+    @Test("What was heard before the cable went in may be the router of another network") func heardBefore() {
+        let world = World()
+        world.plug(into: home)
+        world.run(10)
+        _ = world.rules.answer(sends: true)
+        world.plug(into: nil)
+        world.run(100)
+        world.forget()
+        // The same address at another place, and the old entry is still there.
+        var other = home
+        (other.heardAfter, other.staleBy) = (0, 3)
+        world.plug(into: other)
+        world.run(120)
+        #expect(world.sent.isEmpty && world.isAsking && world.rules.here?.hasRouter == false)
+    }
+
+    // MARK: Nobody is asked
+
+    @Test("Without asking: it may send at once, everywhere, and the router can be as late as it likes")
+    func neverAsks() throws {
+        for late in [0.5, 20, 90, .infinity] {
+            let world = World()
+            world.rules.asksFirst = false
+            var place = home
+            place.knownAfter = late
+            world.plug(into: place)
+            world.run(300)
+            // From the first look on, and always in the same connection: nothing ever pauses.
+            #expect(world.sent.count == 600 && Set(world.sent.map(\.connection)).count == 1, "\(late)")
+            // The clock is another matter.
+            #expect(!world.rules.mayLead && world.rules.networks.allSatisfy { $0.sends == nil })
+            // Asking again: nobody has answered here.
+            world.rules.asksFirst = true
+            #expect(!world.rules.maySend && world.isAsking)
+        }
+        let world = World(wantsToSend: false)
+        world.rules.asksFirst = false
+        world.plug(into: home)
+        world.run(10)
+        #expect(!world.rules.maySend && !world.rules.needsClock)
+        world.plug(into: nil)
+        world.run(100)
+        world.rules.wantsToSend = true
+        #expect(!world.rules.maySend)
+    }
+
+    @Test("Without asking, a «no» still counts as soon as it is certain where we are") func noStillCounts() {
+        for late in [0.5, 20, 90] {
+            let world = World()
+            world.plug(into: home)
+            world.run(10)
+            _ = world.rules.answer(sends: false)
+            world.rules.asksFirst = false
+            #expect(!world.rules.maySend)
+            world.plug(into: nil)
+            world.run(100)
+            world.forget()
+            var place = home
+            place.knownAfter = late
+            world.plug(into: place)
+            world.run(late + 0.5)
+            #expect(world.sent.count <= Int(late * 2), "\(late)")
+            world.forget()
+            world.run(300)
+            #expect(world.sent.isEmpty && !world.rules.maySend, "\(late)")
+        }
+    }
+
     // MARK: The same address elsewhere
 
     @Test("Allowed at home with a router: it does not count at a console with the same fixed address")
@@ -497,7 +621,11 @@ import TonewireTestSupport
     /// allowed.
     @Test("At random: never where nobody has allowed it") func atRandom() {
         var random = SeededRandom(31)
-        let places = [home, hall, console, Place(router: 9), Place(router: 1, isShared: true), nil]
+        var (heard, stale) = (Place(router: 7), Place(router: 8))
+        (heard.heardAfter, stale.heardAfter, stale.staleBy) = (3, 0, 1)
+        let places = [
+            home, hall, console, Place(router: 9), Place(router: 1, isShared: true), heard, stale, nil,
+        ]
         for _ in 0..<200 {
             let world = World()
             var allowed: Set<String> = []
@@ -521,6 +649,42 @@ import TonewireTestSupport
                 }
                 #expect(!world.rules.maySend || allowed.contains(world.rules.place!.id))
             }
+        }
+    }
+
+    /// Cable, address, router and login in every order, with pauses in between. In the end it always sends,
+    /// and before that never where nobody has allowed it.
+    @Test("At random: whatever comes first, in the end it sends", arguments: [true, false])
+    func anyOrder(asksFirst: Bool) throws {
+        var random = SeededRandom(330)
+        for round in 0..<2000 {
+            let world = World()
+            world.plug(into: home)
+            world.run(5)
+            _ = world.rules.answer(sends: true)
+            let id = world.rules.here!.id
+            world.plug(into: nil)
+            world.run(100)
+            world.rules.asksFirst = asksFirst
+            for _ in 0..<Int.random(in: 0...8, using: &random) {
+                var place = home
+                place.knownAfter = [0.5, 4, 30, 61, 200].randomElement(using: &random)!
+                place.expectedAfter = Bool.random(using: &random) ? 0 : min(place.knownAfter, 3)
+                if Bool.random(using: &random) { place.heardAfter = place.knownAfter }
+                let alone = Place(ours: "169.254.7.\(Int.random(in: 1...9, using: &random))", mask: "255.255.0.0")
+                world.plug(into: [place, alone, nil].randomElement(using: &random)!)
+                if Int.random(in: 0..<4, using: &random) == 0 { try world.restart() }
+                if Int.random(in: 0..<4, using: &random) == 0 { world.rules.wokeUp(at: world.now) }
+                world.rules.asksFirst = asksFirst
+                world.run([0.5, 3, 12, 65, 130].randomElement(using: &random)!)
+                #expect(!asksFirst || !world.rules.maySend || world.rules.place?.id == id, "\(round)")
+            }
+            var last = home
+            (last.expectedAfter, last.knownAfter) = (3, 90)
+            if Bool.random(using: &random) { last.heardAfter = 90 }
+            world.plug(into: last)
+            world.run(93)
+            #expect(world.rules.maySend && world.rules.here?.id == id, "\(round)")
         }
     }
 }

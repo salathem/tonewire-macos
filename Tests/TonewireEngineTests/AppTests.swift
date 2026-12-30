@@ -77,7 +77,7 @@ private let app = URL(filePath: #filePath).deletingLastPathComponent().appending
             .microphoneDenied, .cardFails(-1), .audioSystemHangs, .addressTaken(by: 1), .addressNotAllowed,
             .network(.noInterface), .network(.noAddress), .network(.wiFi), .network(.portTaken),
             .network(.notPermitted(1)), .network(.system(1)), .cardOutdated, .checkingStreams, .nothingChosen,
-            .recognisingNetwork, .unknownNetwork, .noNetworkAddress,
+            .recognisingNetwork, .unknownNetwork, .noNetworkAddress, .reconnecting, .gaveUp,
         ]
         var titles: Set<String> = []
         for light in [Light.green, .yellow, .off] + reasons.map(Light.orange) {
@@ -148,6 +148,7 @@ private let app = URL(filePath: #filePath).deletingLastPathComponent().appending
     }
     func renew() { calls.append("renew") }
     func openSettings() { calls.append("settings") }
+    func startAgain() { calls.append("again") }
 }
 
 @MainActor final class PretendedMemory: AppMemory {
@@ -157,6 +158,7 @@ private let app = URL(filePath: #filePath).deletingLastPathComponent().appending
     var cueDevice, cueDeviceName: String?
     var cueVolume: Double?
     var clockDevice, clockDeviceName: String?
+    var asksFirst = true
 }
 
 /// Everything that somebody can click, without a window.

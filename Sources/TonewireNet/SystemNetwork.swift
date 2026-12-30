@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 The Tonewire authors
 
+import Darwin
 import SystemConfiguration
 import TonewireCore
 
@@ -11,8 +12,8 @@ struct NetworkService: Equatable, Sendable {
     /// Every address has its mask at the same place.
     var addresses: [String]
     var masks: [String]
-    /// It names a router, whether that answers or not.
-    var hasRouter: Bool
+    /// The router that it names, whether that answers or not.
+    var named: String?
     /// Of the router, as soon as it has answered.
     var hardware: String?
     var router: String?
@@ -41,17 +42,20 @@ extension NetworkSighting {
             else { return nil }
             return NetworkService(
                 interface: name, addresses: strings(service, "Addresses"),
-                masks: strings(service, "SubnetMasks"), hasRouter: entry(service, "Router") != nil,
+                masks: strings(service, "SubnetMasks"), named: entry(service, "Router").flatMap(string),
                 hardware: entry(service, "ARPResolvedHardwareAddress").flatMap(string),
                 router: entry(service, "ARPResolvedIPAddress").flatMap(string))
         }
-        return sighting(
-            of: services, at: interface, ours, isLinked: isLinked)
+        return sighting(of: services, at: interface, ours, isLinked: isLinked) {
+            NeighbourTable.neighbour($0, on: if_nametoindex(interface))
+        }
     }
 
     /// The services come in no particular order. Only the one with `ours` counts, because from there we send.
+    /// `neighbour`: who has this address, if the system has heard from him.
     static func sighting(
-        of services: [NetworkService], at interface: String, _ ours: UInt32, isLinked: Bool
+        of services: [NetworkService], at interface: String, _ ours: UInt32, isLinked: Bool,
+        neighbour: (UInt32) -> NeighbourTable.Neighbour? = { _ in nil }
     ) -> NetworkSighting {
         var new = NetworkSighting(isLinked: isLinked, address: ours)
         for service in services where service.interface == interface {
@@ -63,7 +67,11 @@ extension NetworkSighting {
                 return new
             }
             // Perhaps another service with the same address knows more.
-            if service.hasRouter { new.router = .expected }
+            if let named = service.named {
+                let heard = IPv4.number(named).flatMap(neighbour)
+                new.router = heard.map { .heard(hardware: $0.hardware, address: named, age: $0.age) }
+                    ?? .expected
+            }
         }
         return new
     }

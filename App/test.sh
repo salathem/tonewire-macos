@@ -107,8 +107,14 @@ kill -9 ${PIDS[next]}
 begin again --agent
 check "After a crash the next one begins at once" 'waits "said again begin" && runs again'
 check "It is set up, and has kept its setup" 'grep -q "\"name\" : \"Stage\"" "$W/library/setup.json"'
-PROCESSOR=$(sleep 5; ps -o time= -p ${PIDS[again]})
+begin restarted --again
+sleep 1
+check "Restarted: the new one waits for the old one" 'runs again && ! said restarted begin'
+kill -TERM ${PIDS[again]}; code again 0
+check "and goes on without a window, because there was none" \
+    'waits "said restarted begin" && sleep 1 && ! said restarted show && runs restarted'
+PROCESSOR=$(sleep 5; ps -o time= -p ${PIDS[restarted]})
 echo "        used so far, with a card that plays: $PROCESSOR"
-kill -TERM ${PIDS[again]}; wait ${PIDS[again]}
+kill -TERM ${PIDS[restarted]}; wait ${PIDS[restarted]}
 [ $BAD = 0 ] && echo "All right" || echo "$BAD wrong"
 exit $((BAD > 0))

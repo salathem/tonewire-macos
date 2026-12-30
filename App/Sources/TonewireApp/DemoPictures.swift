@@ -67,6 +67,34 @@ enum DemoPictures {
         exit(isTooHigh ? 1 : 0)
     }
 
+    /// The entries are the real ones, but drawn by us: macOS only shows a menu on a screen.
+    static func drawMenu(_ folder: URL) -> Never {
+        NSApplication.shared.setActivationPolicy(.prohibited)
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let stage = Demo.Stage(.green, channels: 8)
+        stage.model.engine.start()
+        RunLoop.main.run(until: .now.addingTimeInterval(3))
+        stage.model.look(after: 0)
+        let menu = NSMenu()
+        AppDelegate(stage.model, only: nil, showsWindow: false).fill(menu)
+        let list = VStack(alignment: .leading, spacing: 5) {
+            ForEach(Array(menu.items.enumerated()), id: \.offset) { _, item in
+                if item.isSeparatorItem { Divider() } else {
+                    HStack(spacing: 6) {
+                        Text(verbatim: item.state == .on ? "✓" : " ").frame(width: 12)
+                        Text(item.title).foregroundStyle(item.action == nil ? .secondary : .primary)
+                    }
+                }
+            }
+        }
+        draw(list.font(.system(size: 13)).padding(10).frame(width: 260), folder.appending(path: "menu.png"),
+            NSAppearance(named: .aqua))
+        let icon = Bundle.main.url(forResource: "Tonewire", withExtension: "icns").flatMap(NSImage.init)
+        draw(AboutView(model: stage.model, icon: icon), folder.appending(path: "about.png"),
+            NSAppearance(named: .aqua))
+        exit(0)
+    }
+
     /// Only a few at a time: somebody may be using this computer for something else. `true`: one of them is
     /// too high.
     private static func draw(

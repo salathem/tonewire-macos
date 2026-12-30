@@ -170,11 +170,13 @@ public struct SendingStatus: Equatable, Sendable {
     public var pace: SendingPace
     /// What did not go out in time, or not at all, since the stream began.
     public var gaps: SendingGaps
+    /// So many packets have gone out. As long as it is `sending`, that rises a thousand times per second.
+    public var packets: Int
 
     public init(
         state: SendingState, lateness: Int64 = 0, announcement: OwnAnnouncement? = nil,
         announcementProblem: NetworkProblem? = nil, pace: SendingPace = .own,
-        gaps: SendingGaps = SendingGaps()
+        gaps: SendingGaps = SendingGaps(), packets: Int = 0
     ) {
         self.state = state
         self.lateness = lateness
@@ -182,6 +184,7 @@ public struct SendingStatus: Equatable, Sendable {
         self.announcementProblem = announcementProblem
         self.pace = pace
         self.gaps = gaps
+        self.packets = packets
     }
 }
 

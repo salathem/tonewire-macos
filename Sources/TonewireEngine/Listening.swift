@@ -16,6 +16,8 @@ final class Listening {
     static let wrongPatience = 10 * FrameTime.second
     /// If something is stuck for so long that should heal by itself, it begins anew.
     private static let stuckPatience = 60 * FrameTime.second
+    /// Most devices announce their streams every ten seconds.
+    private static let recently = 60 * FrameTime.second
 
     let interface: String
     let channels: Int
@@ -244,11 +246,34 @@ final class Listening {
         let since = stuckSince ?? now
         stuckSince = since
         guard now - since >= Self.stuckPatience else { return }
+        reopen()
+    }
+
+    /// Fetches everything anew. Whatever plays pauses for a moment.
+    func reopen() {
         stuckSince = nil
-        inlet?.stop()
+        guard let old = inlet else { return }
+        old.stop()
         inlet = open(interface, fromNetwork)
         inlet?.set(timings)
         inlet?.want(wanted)
+    }
+
+    /// For the `Healer`. If a device is off, nothing is wrong here. But if it says that it sends, and nothing
+    /// comes, perhaps something is. As long as any of them plays, nobody may begin all of them anew.
+    func condition(_ reports: [IncomingReport], at now: Int64) -> Healer.Condition {
+        let states = reports.map(\.state)
+        guard !states.contains(where: { $0.isFine || $0.isPlaying }) else { return .fine }
+        if states.contains(where: { if case .network(.system) = $0 { true } else { false } }) {
+            return .missing(patience: 10 * FrameTime.second)
+        }
+        let found = search.report.streams.filter { now - $0.heard < Self.recently }
+        let isMissing = reports.contains { one in
+            one.state == .missing && found.contains {
+                IPv4.number($0.stream.group) == one.stream.group && $0.stream.port == one.stream.port
+            }
+        }
+        return isMissing ? .missing(patience: 20 * FrameTime.second) : .resting
     }
 }
 

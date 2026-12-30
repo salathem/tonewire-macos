@@ -20,11 +20,15 @@ protocol Room: Sendable {
     var withoutAddressSince: Int64? { get }
     var networks: [KnownNetwork] { get }
     func wantToSend(_ yes: Bool)
+    func askFirst(_ yes: Bool)
     func answer(sends: Bool) -> Bool
     func giveClock(_ yes: Bool) -> Bool
     func replace(_ networks: [KnownNetwork])
 
+    var address: UInt32? { get }
     var clock: NetworkClock.Status { get }
+    var clockHeard: Int64? { get }
+    func reopenClock()
     func reading(at now: Int64) -> ClockEstimator.Clock?
     var leader: NetworkClockLeader.Status { get }
 }
@@ -57,11 +61,15 @@ struct NetworkRoom: Room {
     var withoutAddressSince: Int64? { watch.withoutAddressSince }
     var networks: [KnownNetwork] { watch.networks }
     func wantToSend(_ yes: Bool) { if watch.wantsToSend != yes { watch.wantsToSend = yes } }
+    func askFirst(_ yes: Bool) { if watch.asksFirst != yes { watch.asksFirst = yes } }
     func answer(sends: Bool) -> Bool { watch.answer(sends: sends) }
     func giveClock(_ yes: Bool) -> Bool { watch.giveClock(yes) }
     func replace(_ networks: [KnownNetwork]) { watch.replace(networks) }
 
+    var address: UInt32? { watch.address }
     var clock: NetworkClock.Status { watch.clock.status }
+    var clockHeard: Int64? { watch.clock.lastHeard }
+    func reopenClock() { watch.reopenClock() }
     func reading(at now: Int64) -> ClockEstimator.Clock? { watch.clock.clock(at: now) }
     var leader: NetworkClockLeader.Status { own?.status ?? .off }
 }
@@ -75,6 +83,7 @@ public final class SystemDesk: ClockDesk, NetworkDesk, EngineDesk {
         /// As long as there is no room.
         var networks: [KnownNetwork]
         var wantsToSend = false
+        var asksFirst = true
         var giving: Giving?
         var approval: Wish?
         var wasRefused = false
@@ -120,15 +129,17 @@ public final class SystemDesk: ClockDesk, NetworkDesk, EngineDesk {
     /// - Parameters:
     ///   - device: The one that was chosen the last time. `nil`: none.
     ///   - networks: What was stored the last time. Empty: nothing is allowed anywhere.
+    ///   - asksFirst: `false` only if somebody has chosen that on this computer.
     ///   - store: Called on another thread whenever they have changed.
     public convenience init(
-        device: String? = nil, networks: [KnownNetwork] = [],
+        device: String? = nil, networks: [KnownNetwork] = [], asksFirst: Bool = true,
         store: @escaping @Sendable ([KnownNetwork]) throws -> Void
     ) {
         let device = AudioDeviceClock(uid: device)
         self.init(device, DeviceList { AudioDeviceClock.devices }, networks, store) { interface, networks in
             NetworkRoom(interface, networks, device)
         }
+        self.asksFirst = asksFirst
     }
 
     /// Only tests give anything else.
@@ -169,6 +180,17 @@ public final class SystemDesk: ClockDesk, NetworkDesk, EngineDesk {
             return content.room
         }
         if let room { room.replace(networks) } else { save(networks) }
+    }
+
+    public var asksFirst: Bool {
+        get { content.withLock(\.asksFirst) }
+        set {
+            let room = content.withLock { content in
+                content.asksFirst = newValue
+                return content.room
+            }
+            room?.askFirst(newValue)
+        }
     }
 
     public func takeStoreFailure() -> Bool {
@@ -232,7 +254,8 @@ public final class SystemDesk: ClockDesk, NetworkDesk, EngineDesk {
         case .following: .notNeeded
         case .problem: .impossible
         }
-        return ClockStatus(source: source, device: state, giving: giving)
+        return ClockStatus(
+            source: source, device: state, giving: giving, isBlocked: room?.clock == .problem(.portTaken))
     }
 
     private func pace(_ room: (any Room)?, _ device: AudioDeviceClock.Status) -> CurrentPace {
@@ -262,9 +285,10 @@ public final class SystemDesk: ClockDesk, NetworkDesk, EngineDesk {
         // Not inside: that takes a moment, and the window should not have to wait.
         old?.stop()
         guard let interface else { return device.stop() }
-        let known = content.withLock { $0.room == nil ? ($0.networks, $0.wantsToSend) : nil }
-        guard let (networks, wantsToSend) = known else { return }
+        let known = content.withLock { $0.room == nil ? ($0.networks, $0.wantsToSend, $0.asksFirst) : nil }
+        guard let (networks, wantsToSend, asksFirst) = known else { return }
         let new = open(interface, networks)
+        new.askFirst(asksFirst)
         new.wantToSend(wantsToSend)
         content.withLock { $0.room = new }
         new.start { [weak self] in self?.noteNetworks(new) }
@@ -340,6 +364,11 @@ public final class SystemDesk: ClockDesk, NetworkDesk, EngineDesk {
         }
         content.withLock { if $0.approval == wish { $0.approval = nil } }
     }
+
+    var address: UInt32? { room?.address }
+    var clock: NetworkClock.Status { room?.clock ?? .searching }
+    var clockHeard: Int64? { room?.clockHeard }
+    func reopenClock() { room?.reopenClock() }
 
     func lacksAddress(at now: Int64) -> Bool {
         room?.withoutAddressSince.map { now - $0 >= Self.addressPatience } ?? false

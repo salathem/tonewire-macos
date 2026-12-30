@@ -28,6 +28,7 @@ private final class PretendedRoom: Room {
         var withoutAddressSince: Int64?
         var networks: [KnownNetwork]
         var wantsToSend = false
+        var asksFirst = true
         var clock = NetworkClock.Status.searching
         var reading: ClockEstimator.Clock?
         /// Somebody else already gives the clock.
@@ -72,6 +73,7 @@ private final class PretendedRoom: Room {
     var withoutAddressSince: Int64? { now.withoutAddressSince }
     var networks: [KnownNetwork] { now.networks }
     func wantToSend(_ yes: Bool) { change { $0.wantsToSend = yes } }
+    func askFirst(_ yes: Bool) { content.withLock { $0.asksFirst = yes } }
     func answer(sends: Bool) -> Bool { decide { $0.sends = sends } }
     func giveClock(_ yes: Bool) -> Bool { decide { $0.givesClock = yes } }
     func replace(_ networks: [KnownNetwork]) { change { $0.networks = networks } }
@@ -82,7 +84,10 @@ private final class PretendedRoom: Room {
         return true
     }
 
+    var address: UInt32? { now.here == nil ? nil : 0xC000_0207 }
     var clock: NetworkClock.Status { now.clock }
+    var clockHeard: Int64? { nil }
+    func reopenClock() {}
     func reading(at _: Int64) -> ClockEstimator.Clock? { now.reading }
     var leader: NetworkClockLeader.Status {
         let now = now

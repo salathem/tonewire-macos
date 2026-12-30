@@ -20,6 +20,7 @@ import TonewireEngine
 ///                                   --dock             and in the Dock, for tools that only see such apps
 ///     Tonewire --demo --pictures <folder>    draws every page into a file, and shows nothing on the screen
 ///     Tonewire --demo --project <folder>     draws the two pictures for the page of the project
+///     Tonewire --demo --menu <folder>        draws only the menu of the icon and "About Tonewire"
 ///     Tonewire --demo --clicks <folder>      clicks through every page by itself. Nobody sees it
 ///     Tonewire --demo --load                 says how much work the window is, with 2 and with 64 channels
 ///     Tonewire --demo --hidden <folder>      runs like the real one, but only writes what it would show. For
@@ -37,6 +38,9 @@ enum Demo {
         if arguments.contains("--load") { DemoClicks.measureLoad() }
         if let folder = value("--pictures") {
             DemoPictures.run(URL(filePath: folder, directoryHint: .isDirectory))
+        }
+        if let folder = value("--menu") {
+            DemoPictures.drawMenu(URL(filePath: folder, directoryHint: .isDirectory))
         }
         if let folder = value("--project") {
             DemoPictures.drawForProject(URL(filePath: folder, directoryHint: .isDirectory))
@@ -78,7 +82,7 @@ enum Demo {
         }
         let delegate = AppDelegate(
             Stage(.green, store: SetupStore(folder: folder)).model, only: only,
-            showsWindow: start != .byLaunchd || hadWindow)
+            showsWindow: Launch.showsWindow(arguments, hadWindow: hadWindow))
         delegate.says = { print($0) }
         Launch.run(delegate)
     }
@@ -121,6 +125,9 @@ enum Demo {
                 network.announce(stream.name, "239.69.42.\(i + 1)", channels: stream.channels)
             }
             let engine = Engine(store: store, card: card, network: network, desk: desk)
+            if [.reconnecting, .gaveUp].contains(scene) {
+                engine.pretendTrouble(isOver: scene == .gaveUp)
+            }
             if isSetUp {
                 try? engine.change(to: Setup(
                     id: 7, name: name, channels: channels, interface: "en7", interfaceTitle: "Ethernet",
@@ -132,9 +139,11 @@ enum Demo {
             memory.cueDevice = device
             // Neither the clipboard of the user nor his screen changes.
             model = AppModel(
-                engine, login: login, memory: memory, cue: cue, desk: desk, findInterfaces: { interfaces },
+                engine, login: login, memory: memory, cue: cue, desk: desk,
+                diary: Diary(folder: store.folder), findInterfaces: { interfaces },
                 pasteboard: pasteboard,
                 show: { [shown] in shown.urls.append($0) })
+            model.reveal = { [shown] in shown.urls.append($0) }
             player = Player(card, isSilent: scene != .green)
         }
     }
@@ -148,6 +157,7 @@ enum Demo {
         var cueDevice, cueDeviceName: String?
         var cueVolume: Double?
         var clockDevice, clockDeviceName: String?
+        var asksFirst = true
     }
 
     final class Login: LoginItem {
@@ -156,6 +166,8 @@ enum Demo {
         func turnOff() { state = .off }
         func renew() {}
         func openSettings() {}
+        func startAgain() { restarts += 1 }
+        private(set) var restarts = 0
     }
 
     /// Something that looks like music in the bars. Nobody ever hears it: it goes to a card that does not

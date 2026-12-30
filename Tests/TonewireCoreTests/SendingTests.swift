@@ -156,7 +156,7 @@ import TonewireTestSupport
         #expect(Array(gone[8...]) == Array(("application/sdp\0" + line).utf8))
     }
 
-    /// Every ten seconds, plus or minus a random third, also in a network with many streams: a console lets go of
+    /// Every ten seconds, plus or minus a random tenth, also in a network with many streams: a console lets go of
     /// a stream that is announced too seldom. Only with very many all together stay near 40,000 bit/s.
     @Test func announcesLessOftenIfThereAreMany() {
         var random = SeededRandom(3)
@@ -164,9 +164,9 @@ import TonewireTestSupport
             let all = (0..<2000).map { _ in
                 Double(OwnAnnouncement.pause(announcements: count, bytes: 300, using: &random)) / 1e9
             }
-            #expect(all.min()! >= seconds * 0.6666 && all.max()! <= seconds * 1.3334)
+            #expect(all.min()! >= seconds * 0.8999 && all.max()! <= seconds * 1.1001)
             // It uses the whole range, so that not everybody announces at the same time.
-            #expect(all.min()! < seconds * 0.68 && all.max()! > seconds * 1.32)
+            #expect(all.min()! < seconds * 0.905 && all.max()! > seconds * 1.095)
             let bits = Double(count * 300 * 8) / (all.reduce(0, +) / 2000)
             #expect(bits < 41_000 && (count < 167 || bits > 39_000), "\(count): \(bits) bit/s")
         }

@@ -10,6 +10,7 @@ enum Words: String, CaseIterable {
     case notSetUpTitle, notSetUpText, preparingTitle, preparingText, checkingAddressTitle, checkingAddressText
     case checkingStreamsTitle, checkingStreamsText, recognisingTitle, recognisingText, nothingChosenTitle,
         nothingChosenText, incomingTitle
+    case reconnectingTitle, reconnectingText, gaveUpTitle, gaveUpText
     case cardNotInstalledTitle, cardNotInstalledText, cardNotLoadedTitle, cardNotLoadedText
     case cardOutdatedTitle, cardOutdatedText
     case microphoneQuestionTitle, microphoneQuestionText, microphoneDeniedTitle, microphoneDeniedText
@@ -49,6 +50,7 @@ enum Words: String, CaseIterable {
     case channelOne, hearsChannel, chooseOutput, cueMissing, cueTaken, cueFails
     case clock, clockOwn, clockNetwork, clockFrom, clockDeviceMissing, clockDeviceFails
     case clockMeasures, clockListens, clockIsGiven, clockIsNotGiven
+    case clockBlocked
     case clockTakenFrom, clockFromNobody, clockGive, clockHere, clockHelp
     case clockNotGivenTitle, clockNotGivenText
 
@@ -58,6 +60,9 @@ enum Words: String, CaseIterable {
     case quitTitle, quitText, quitListeningText, quitStay, quitStayListening, quitButton
     case menuShow, menuQuit, menuEdit, menuUndo, menuCut, menuCopy, menuPaste, menuSelectAll, menuWindow
     case menuClose, iconHint, iconMenu
+    case menuAskFirst, askFirstTitle, askFirstText, askFirstOff
+    case menuRestart, restartTitle, restartText, restartListeningText, restartButton
+    case menuAbout, aboutText, aboutVersion, aboutCard, aboutNoCard, aboutSource, aboutLicense, aboutDiary
 
     case askTitle, askText, askYes, askNo, refusedHere, refusedText, sendHere, networkNoRouter,
         onlyListensHere
