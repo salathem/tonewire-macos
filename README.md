@@ -23,6 +23,7 @@ A sound card for your network cable. Every program on the Mac can use sound that
 | Mac to PC and PC to Mac at the same time, 8 channels each way, more than two hours | No packet lost. Once the PC began its stream anew, with 6 seconds of silence |
 | Mac to a mixing console, 2 channels for an hour, with about 40 other streams in the network | No packet lost on the network, and the console had sound all the time |
 | Three Macs to the same console at once, 34 channels, 40 minutes | No dropout. All streams within 0.4 ms of the clock of the console |
+| Two Macs already on, the console switched on last | Sound out 14 and 32 seconds after the cable or the address came, by itself. Nobody had to click |
 | Cable out and in again, three times | Sound back 4 to 6 seconds after plugging in. Nearly all of that is macOS getting its address |
 | The card and all streams at the speed of another sound card | Within one millionth |
 
