@@ -132,6 +132,12 @@ enum Demo {
                 try? engine.change(to: Setup(
                     id: 7, name: name, channels: channels, interface: "en7", interfaceTitle: "Ethernet",
                     firstGroup: 0xEF45_0A01, sends: sends))
+                if scene == .noInterface {
+                    let other = WiredInterface(id: "en11", title: "USB 10/100/1000 LAN", isConnected: true)
+                    let more = WiredInterface(id: "en4", title: "Ethernet 2", isConnected: false)
+                    engine.pretendMissing(
+                        MissingAdapter(title: "Ethernet", others: [other, more], suggestion: other))
+                }
                 for name in incoming { PretendedScene.choose(name, in: engine, network) }
             }
             let memory = Memory()
@@ -158,6 +164,7 @@ enum Demo {
         var cueVolume: Double?
         var clockDevice, clockDeviceName: String?
         var asksFirst = true
+        var usesMicrophone = false
     }
 
     final class Login: LoginItem {

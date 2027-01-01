@@ -15,6 +15,7 @@ enum Words: String, CaseIterable {
     case cardOutdatedTitle, cardOutdatedText
     case microphoneQuestionTitle, microphoneQuestionText, microphoneDeniedTitle, microphoneDeniedText
     case cardFailsTitle, cardFailsText, audioSystemHangsTitle, audioSystemHangsText
+    case adapterMissing, adapterGone, adapterTake
     case noInterfaceTitle, noInterfaceText, noCableTitle, noCableText, noAddressTitle, noAddressText
     case wiFiTitle, wiFiText
     case networkNotPermittedTitle, networkNotPermittedText, portTakenTitle, portTakenText
@@ -63,6 +64,7 @@ enum Words: String, CaseIterable {
     case menuAskFirst, askFirstTitle, askFirstText, askFirstOff
     case menuRestart, restartTitle, restartText, restartListeningText, restartButton
     case menuAbout, aboutText, aboutVersion, aboutCard, aboutNoCard, aboutSource, aboutLicense, aboutDiary
+    case aboutShared, aboutOlderCard, aboutChosen, aboutMicrophone
 
     case askTitle, askText, askYes, askNo, refusedHere, refusedText, sendHere, networkNoRouter,
         onlyListensHere

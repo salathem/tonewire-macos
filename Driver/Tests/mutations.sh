@@ -36,6 +36,11 @@ mistake() {   # part of test.sh, file, what the mistake is, old text, new text
 }
 C=TonewireDriver.c
 plain() { mistake plain $C "$@"; }
+# What the app is built with too.
+H=Share/include/tonewire_share.h
+header() { mistake plain $H "$@"; }
+reader() { mistake share Share/share.c "$@"; }
+shared() { mistake share $C "$@"; }
 
 # Properties
 plain "The buffer is not checked for its size" 'if (question->roomSize < size) return' 'if (false) return'
@@ -62,12 +67,12 @@ mistake memory $C "The layout runs over its end" 'for (UInt32 i = 1; i < state.c
     'for (UInt32 i = 1; i <= state.channels; i++) {'
 
 # 64 channels. The driver this one comes from only had 32.
-plain "The mark has only six bits for the channels" 'UInt32 count = mark & MARK_CHANNELS;' \
-    'UInt32 count = mark & 0x3F;'
-plain "The first frame with 64 channels looks busy" 'BUSY = 0x80' 'BUSY = 0x40'
+header "The mark has only six bits for the channels" 'uint32_t count = mark & TW_MARK_CHANNELS;' \
+    'uint32_t count = mark & 0x3F;'
+header "The first frame with 64 channels looks busy" 'TW_BUSY = 0x80' 'TW_BUSY = 0x40'
 plain "The state has only six bits for the channels" 'all >> 16 & 0xFF' 'all >> 16 & 0x3F'
 plain "The state has only six bits for the safe ones" 'all >> 24 & 0xFF' 'all >> 24 & 0x3F'
-mistake memory $C "A slot has room for 32 channels" 'sound[CHANNELS]; } Slot;' 'sound[32]; } Slot;'
+header "A slot has room for 32 channels" 'sound[TW_CHANNELS]; } TWSlot;' 'sound[32]; } TWSlot;'
 plain "33 channels are the limit" 'count > CHANNELS) return false;' 'count > 33) return false;'
 plain "65 channels count" 'count > CHANNELS) return false;' 'count > CHANNELS + 1) return false;'
 
@@ -107,9 +112,9 @@ plain "Times before the beginning write beside the ring" '        if (frame < 0)
         if (atomic_exchange' '        Slot *slot = &ring[frame % RING];
         if (atomic_exchange'
 plain "NaN comes through" 'fabsf(sound) <= 8 ? sound : 0' 'fabsf(sound) > 8 ? 0 : sound'
-plain "Old sound comes back a round later" 'if (mark >> 8 != (UInt64)frame) continue;' ''
-plain "The reader does not notice that somebody writes" \
-    'if (atomic_load_explicit(&slot->mark, memory_order_relaxed) == mark) continue;' 'if (true) continue;'
+header "Old sound comes back a round later" 'if (mark >> 8 != (uint64_t)frame) continue;' ''
+header "The reader does not notice that somebody writes" \
+    'if (atomic_load_explicit(&slot->mark, memory_order_relaxed) == mark) {' 'if (true) {'
 plain "The writer does not mark the slot as busy" \
     'if (atomic_exchange_explicit(&slot->mark, BUSY, memory_order_acquire) == BUSY) continue;' ''
 plain "Two write into the same slot" \
@@ -118,8 +123,8 @@ plain "Two write into the same slot" \
 plain "Emptying opens a busy slot" 'if (mark == BUSY) continue;' ''
 plain "Emptying deletes half a frame" 'if (mark == BUSY) continue;' 'if (mark == BUSY) continue;
         for (UInt32 c = 0; c < CHANNELS; c++) atomic_store(&ring[i].sound[c], 0);'
-plain "A frame counts in channels it does not have" 'UInt32 count = mark & MARK_CHANNELS;' \
-    'UInt32 count = CHANNELS;'
+header "A frame counts in channels it does not have" 'uint32_t count = mark & TW_MARK_CHANNELS;' \
+    'uint32_t count = TW_CHANNELS;'
 plain "In a gap the buffer stays as it was" \
     'if (in) memset(buffer, 0, (size_t)frames * state.safe * sizeof(Float32));' ''
 plain "The input reads at the wrong time" 'in ? &cycle->mInputTime : &cycle->mOutputTime' \
@@ -226,6 +231,41 @@ plain "The back does not tell what is new" 'if (count > first) host->PropertiesC
 plain "The back also tells about the devices" \
     'host->PropertiesChanged(host, back, count - first, &addresses[first]);' \
     'host->PropertiesChanged(host, back, count, addresses);'
+
+# The memory for the app
+shared "Nobody asks who wants the sound" '    const char *team = APP_TEAM;' '    if (process != 0) return NULL;
+    const char *team = APP_TEAM;'
+shared "Without a signature of its own, the card trusts somebody" \
+    'if (!team[0]) return "the sound card has no certain signature";' 'if (!team[0]) return NULL;'
+shared "Somebody else may bring back the key" 'gKey.process == process && mach' 'mach'
+shared "A key counts for ever" ' && mach_absolute_time() < gKey.until' ''
+shared "A key counts twice" '    memset(&gKey, 0, sizeof gKey);' ''
+shared "Any key counts" ' && timingsafe_bcmp(gKey.text, text, sizeof text) == 0' ''
+shared "The name goes to everybody" '!no && gShared.name[0] && gShared.process == process' 'gShared.name[0]'
+shared "The name comes twice" '        gShared.name[0] = 0;
+    } else' '    } else'
+shared "The name counts for ever" '    shm_unlink(name);
+    os_unfair' '    os_unfair'
+shared "Everybody can write into the memory" 'O_EXCL, 0444)' 'O_EXCL, 0666)'
+shared "The memory stays after the app has gone" 'if (gShared.memory == memory && !isOurs) changeShare' \
+    'if (false && !isOurs) changeShare'
+shared "There is no sign of life" '    if (gShared.memory) atomic_store_explicit(&gShared.memory->head.beat' \
+    '    if (!memory) atomic_store_explicit(&gShared.memory->head.beat'
+shared "The old memory does not know that it is over" '    atomic_store(&old->head.ended, 1);' ''
+shared "The old memory is never given back" '        munmap(memory, sizeof(TWShare));
+        return;' '        return;'
+shared "The memory goes while somebody is writing into it" '    if (atomic_load(&gSharing) == 0) {' '    if (true) {'
+shared "What goes into the back comes to the app" 'if (out && device == CARD) share(' 'if (out) share('
+shared "Nothing comes to the app" 'if (out && device == CARD) share(' 'if (false) share('
+shared "A new plan does not come to the app" '    shareClock(gShared.memory);
+}' '}'
+shared "The app does not see that the clock is being written" \
+    'atomic_store_explicit(&head->turn, turn + 1, memory_order_relaxed);' ''
+shared "Parts of a tick get lost on the way to the app" \
+    'atomic_store_explicit(&head->rest, (UInt64)times[count - 1], memory_order_relaxed);' ''
+reader "The app takes half a plan" 'memory_order_relaxed) != turn || after' 'memory_order_relaxed) == 1 || after'
+reader "The app is one point behind" 'number = first + i + more;' 'number = first + i + more - 1;'
+reader "Another layout counts" ' && head->layout == TW_LAYOUT' ''
 
 # Bundle and package
 mistake plain build.sh "The bundle names another version" 'CFBundleVersion $VERSION"' 'CFBundleVersion 99"'

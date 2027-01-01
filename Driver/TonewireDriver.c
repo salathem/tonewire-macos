@@ -17,33 +17,58 @@
 //    numbers, and calls to the old one end with an error.
 //  - All questions about properties go through `ask`. So no answer can ever contradict another.
 //  - The driver never uses Core Audio itself. AudioServerPlugIn.h forbids that.
+//  - What programs play also goes into a memory that our app can read, see "Sharing". Nobody else gets it.
 //
-// It is based on AudioServerPlugIn.h and AudioHardwareBase.h from Apple's SDK, and on nothing else.
+// It is based on AudioServerPlugIn.h and AudioHardwareBase.h from Apple's SDK. To recognise our app it asks
+// the kernel who signed it, see `refusal`.
 #include <CoreAudio/AudioServerPlugIn.h>
 #include <CoreFoundation/CoreFoundation.h>
+#include <Security/Security.h>
 #include <dispatch/dispatch.h>
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <mach/mach_time.h>
 #include <math.h>
 #include <os/lock.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+// After Core Audio, so that the compiler checks the real-time path in there too.
+#include "Share/include/tonewire_share.h"
 
 /// The version of the driver. It is written only here, and build.sh puts it into the bundle too. It rises
 /// when the driver changes, and only then: that is how the app sees whether the installed one is outdated.
-#define VERSION "2"
+#define VERSION "3"
 
 #define BUNDLE_ID "org.tonewire.driver"
 #define CARD_UID "org.tonewire.card"
 #define BACK_UID "org.tonewire.back"
 #define MODEL_UID "org.tonewire.model"
 #define MANUFACTURER "Tonewire"
+/// The app that may have what programs play, and who must have signed it, see "Sharing". Only a test asks for
+/// somebody else.
+#ifndef APP_ID
+#define APP_ID "org.tonewire.mac"
+#define APP_TEAM ourTeam()
+#endif
+// Also only for tests, where the driver runs inside of the program that asks. In the audio system, this would
+// only be the audio system itself.
+#ifdef TRUSTS_ITSELF
+#define TRUSTS(process) ((process) == getpid())
+#endif
 // kAudioDevicePropertyWantsStreamFormatsRestored. Xcode knows this name only since version 27.
 #define WANTS_STREAM_FORMATS_RESTORED 'resf'
 
-/// What only this driver has, see `own`. The app writes the same four.
+/// What only this driver has, see `own`. The app writes the same five.
 enum { OWN_VERSION = 'tver', OWN_CONFIG = 'tcfg', OWN_CLIENTS = 'tcli', OWN_CLOCK = 'tclk' };
+enum { OWN_SHARE = 'tshr' };
 
 enum { CARD = 0, BACK = 1, DEVICES = 2 };
 enum { CHANNELS = 64, FIRST_CHANNELS = 2, NAME_LIMIT = 64 };
@@ -62,6 +87,12 @@ enum { RING = 32768 };
 /// So long the card stays away when it gets a new name, see `renameCard`. Only tests choose something else.
 #ifndef GAP_MS
 #define GAP_MS 500
+#endif
+
+/// So long a key or the name of a shared memory is worth something, see "Sharing". Only tests choose
+/// something else.
+#ifndef KEY_MS
+#define KEY_MS 2000
 #endif
 
 // MARK: - State
@@ -143,15 +174,11 @@ static inline bool findObject(AudioObjectID object, UInt32 *device, UInt32 *kind
 
 // MARK: - Rings
 
-/// One frame in the ring. The mark says which one it is, and how many channels it has. A reader only takes
-/// exactly the frame it is looking for. So after a gap, after the end of a program or after a round in the
-/// ring there is always silence, and never old sound.
-///
-/// Every slot has room for all 64 channels, no matter how many there are now. So there is no wrong place in
-/// the ring.
-typedef struct { _Atomic UInt64 mark; _Atomic Float32 sound[CHANNELS]; } Slot;
-enum { MARK_CHANNELS = 0x7F, EMPTY = 0, BUSY = 0x80 };   // the last two have no channels
-_Static_assert(CHANNELS <= MARK_CHANNELS, "The number of channels does not fit into the mark");
+/// One frame in a ring. The app reads the same ones, so the header says how they look.
+typedef TWSlot Slot;
+enum { MARK_CHANNELS = TW_MARK_CHANNELS, EMPTY = TW_EMPTY, BUSY = TW_BUSY };
+_Static_assert(CHANNELS == TW_CHANNELS && RING == TW_RING && PERIOD == TW_PERIOD,
+               "The app counts in another way");
 
 /// What each device plays. The other one hears it. The memory is reserved, but only used once a device has
 /// run. It is never freed, so even a late call always finds valid memory.
@@ -204,25 +231,6 @@ static void put(Slot *ring, SInt64 frame, UInt32 frames, UInt32 channels,
     }
 }
 
-/// Only writes what is there. Everything else in the buffer must already be silent.
-static void get(Slot *ring, SInt64 frame, UInt32 frames, UInt32 channels, Float32 *to) CA_REALTIME_API {
-    for (UInt32 i = 0; i < frames; i++, frame++, to += channels) {
-        if (frame < 0) continue;
-        Slot *slot = &ring[frame % RING];
-        const UInt64 mark = atomic_load_explicit(&slot->mark, memory_order_acquire);
-        if (mark >> 8 != (UInt64)frame) continue;
-        UInt32 count = mark & MARK_CHANNELS;
-        if (count > channels) count = channels;
-        for (UInt32 c = 0; c < count; c++) {
-            to[c] = atomic_load_explicit(&slot->sound[c], memory_order_relaxed);
-        }
-        // If somebody has written there in the meantime, this frame may be half old and half new.
-        atomic_thread_fence(memory_order_acquire);
-        if (atomic_load_explicit(&slot->mark, memory_order_relaxed) == mark) continue;
-        memset(to, 0, count * sizeof *to);
-    }
-}
-
 // MARK: - Clock
 //
 // Normally the clock is the one of the Mac. The app can lead it with `OWN_CLOCK`: a little faster or slower,
@@ -252,6 +260,7 @@ enum { LIMIT = 500, STEP = 10, LED = 30 };
 /// So many points one plan has at most: until the wish ends, and then all the way back.
 enum { PLANNED = 96 };
 _Static_assert(PLANNED >= LED + LIMIT / STEP + 3, "A plan does not fit");
+_Static_assert(PLANNED == TW_PLANNED, "The app counts in another way");
 
 /// Ticks since the beginning, with 64 binary places. So nothing is lost when one plan follows another.
 typedef unsigned __int128 Fine;
@@ -639,6 +648,16 @@ static OSStatus configure(CFTypeRef value) {
     return noErr;
 }
 
+/// What the app gets to read, see "Sharing". Under `gLock`.
+static struct {
+    TWShare *memory;    // NULL: nobody gets anything
+    pid_t process;      // who got it
+    char name[32];      // until somebody has fetched it, or until it is worth nothing any more
+    bool isWatched;     // `watchShare` comes again
+    int problem;        // errno, if the last attempt has failed
+} gShared;
+static void shareClock(TWShare *memory);
+
 // MARK: - Leading the clock
 
 /// The plan that counts, exactly and with its speeds. `speeds[i]` counts from point `first + i` to the next
@@ -708,6 +727,7 @@ static void lead(Float64 speed) {
     gExact = exact;
     gLedAt = speed;
     gLedUntil = named + 1 + LED;
+    shareClock(gShared.memory);
 }
 
 /// Under `gLock`. Does the last wish still count?
@@ -757,10 +777,335 @@ static OSStatus steer(CFTypeRef value) {
     return noErr;
 }
 
+// MARK: - Sharing
+//
+// The app could hear what programs play at the inputs of the back. But macOS calls every input a microphone:
+// it asks the user, and shows an orange dot for as long as the app runs. So the card also writes everything
+// into a memory that the app can read.
+//
+// **Nobody else may get at it.** Otherwise a program could listen without macOS noticing:
+//  1. The app asks for a key. macOS says which process that is, and `refusal` asks the kernel who has signed
+//     it.
+//  2. Only then it gets one, and it is worth something for two seconds. The same process must bring it back,
+//     and is looked at once more. So it is no use to ask, and to turn into our app right after that: whoever
+//     could bring back the key is then no longer there.
+//  3. Now there is a new memory with a name that nobody can guess. The app fetches the name. After two
+//     seconds it is gone, and only whoever already has the memory can still read it. Nobody can ever write.
+//  4. Four times per second the process is looked at again. When it has gone, the memory goes too.
+//
+// The real-time thread never waits for any of that. It looks up where to write, and says so while it does.
+
+/// What the card writes into besides its ring. NULL: nobody reads.
+static _Atomic(TWShare *) gShare;
+/// So many threads are writing into it right now.
+static _Atomic UInt32 gSharing;
+
+/// As long as somebody is in here, the memory stays. Whoever wants to take it away first takes away `gShare`,
+/// and then waits until nobody is in here any more.
+static void share(SInt64 frame, UInt32 frames, UInt32 channels, const Float32 *from) CA_REALTIME_API {
+    atomic_fetch_add(&gSharing, 1);
+    TWShare *memory = atomic_load(&gShare);
+    if (memory) {
+        put(memory->ring, frame, frames, channels, from);
+        atomic_fetch_add_explicit(&memory->head.written, frames, memory_order_relaxed);
+    }
+    atomic_fetch_sub(&gSharing, 1);
+}
+
+/// See `empty`. Not on the real-time path.
+static void emptyShare(void) {
+    atomic_fetch_add(&gSharing, 1);
+    TWShare *memory = atomic_load(&gShare);
+    if (memory) empty(memory->ring);
+    atomic_fetch_sub(&gSharing, 1);
+}
+
+/// Under `gLock`. Writes where the clock is now, and where it will be if nobody leads it any more. The app
+/// calculates the rest in the same way as `pointIn`.
+static void shareClock(TWShare *memory) {
+    if (!memory) return;
+    Fine both[2];
+    const Fine *times = gExact.times;
+    UInt64 first = gExact.first;
+    UInt32 count = gExact.count;
+    if (count == 0) {
+        first = pointNow().number;
+        both[0] = exactTimeOf(first), both[1] = exactTimeOf(first + 1);
+        times = both, count = 2;
+    }
+    TWHead *head = &memory->head;
+    const UInt64 turn = atomic_load_explicit(&head->turn, memory_order_relaxed);
+    atomic_store_explicit(&head->turn, turn + 1, memory_order_relaxed);
+    atomic_thread_fence(memory_order_release);
+    atomic_store_explicit(&head->first, first, memory_order_relaxed);
+    atomic_store_explicit(&head->last, count - 1, memory_order_relaxed);
+    atomic_store_explicit(&head->rest, (UInt64)times[count - 1], memory_order_relaxed);
+    for (UInt32 i = 0; i < count; i++) {
+        atomic_store_explicit(&head->ticks[i], (UInt64)(times[i] >> 64), memory_order_relaxed);
+    }
+    atomic_store_explicit(&head->turn, turn + 2, memory_order_release);
+}
+
+// What the kernel knows about the signature of a process. Apple has not written it down for others, but the
+// numbers are in the source of the kernel (bsd/sys/codesign.h, osfmk/kern/cs_blobs.h), and do not change. The
+// official way, Security.framework, would have to read the app on the disk. In here nobody may do that.
+extern int csops(pid_t process, unsigned int operation, void *room, size_t size);
+enum { SIGNED_STATUS = 0, SIGNED_IDENTITY = 11, SIGNED_TEAM = 14, SIGNED_CATEGORY = 17 };
+enum { IS_VALID = 0x1, IS_AD_HOC = 0x2, MAY_BE_DEBUGGED = 0x4, IS_HARDENED = 0x10000 };
+enum { WAS_DEBUGGED = 0x10000000, DEVELOPER_ID = 6 };
+
+/// `text` has room for 128 bytes. The kernel writes eight bytes in front of it.
+static bool readSignature(pid_t process, unsigned int what, char *text) {
+    char room[8 + 128] = {0};
+    if (csops(process, what, room, sizeof room - 1) != 0) return false;
+    strlcpy(text, room + 8, 128);
+    return text[0] != 0;
+}
+
+/// Who has signed this driver. Empty: nobody in particular, for example if somebody has built it himself.
+__attribute__((unused)) static const char *ourTeam(void) {
+    static char team[128];
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        Dl_info place;
+        if (dladdr((const void *)&gShare, &place) == 0) return;
+        const char *path = place.dli_fname;
+        const CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)path,
+                                                                     (CFIndex)strlen(path), false);
+        SecStaticCodeRef code = NULL;
+        CFDictionaryRef all = NULL;
+        if (url && SecStaticCodeCreateWithPath(url, kSecCSDefaultFlags, &code) == errSecSuccess
+            && SecCodeCopySigningInformation(code, kSecCSSigningInformation, &all) == errSecSuccess) {
+            const CFTypeRef name = CFDictionaryGetValue(all, kSecCodeInfoTeamIdentifier);
+            const bool isText = name && CFGetTypeID(name) == CFStringGetTypeID();
+            if (!isText || !CFStringGetCString(name, team, sizeof team, kCFStringEncodingUTF8)) team[0] = 0;
+        }
+        release(all), release(code), release(url);
+    });
+    return team;
+}
+
+/// Why this process does not get the sound, in a few words for a log. NULL: it is our app.
+///
+/// It must be exactly this app, signed by whoever has signed this driver, with a certificate that Apple has
+/// confirmed. And nobody may be able to get into it from outside.
+static const char *refusal(pid_t process) {
+#ifdef TRUSTS
+    if (TRUSTS(process)) return NULL;
+#endif
+    const char *team = APP_TEAM;
+    if (!team[0]) return "the sound card has no certain signature";
+    UInt32 status = 0, category = 0;
+    char text[128];
+    const bool isKnown = process > 0 && csops(process, SIGNED_STATUS, &status, sizeof status) == 0;
+    if (!isKnown) return "nobody knows who asks";
+    if (!(status & IS_VALID) || status & IS_AD_HOC) return "the app has no certain signature";
+    if (!(status & IS_HARDENED)) return "the app is not protected";
+    if (status & (MAY_BE_DEBUGGED | WAS_DEBUGGED)) return "somebody can look into the app";
+    if (csops(process, SIGNED_CATEGORY, &category, sizeof category) != 0) category = 0;
+    if (category != DEVELOPER_ID) return "Apple has not confirmed who made the app";
+    if (!readSignature(process, SIGNED_TEAM, text)) text[0] = 0;
+    if (strcmp(text, team) != 0) return "somebody else made the app";
+    if (!readSignature(process, SIGNED_IDENTITY, text)) text[0] = 0;
+    return strcmp(text, APP_ID) == 0 ? NULL : "it is another app";
+}
+
+/// 128 bits that nobody can guess, in 26 letters and digits.
+enum { SECRET = 27 };
+static void makeSecret(char *text) {
+    static const char LETTERS[] = "abcdefghijklmnopqrstuvwxyz234567";
+    UInt8 random[SECRET - 1];
+    arc4random_buf(random, sizeof random);
+    for (UInt32 i = 0; i < SECRET - 1; i++) text[i] = LETTERS[random[i] % 32];
+    text[SECRET - 1] = 0;
+}
+
+/// The last key, and who has got it. Under `gLock`. There is only one: two of our app never run at once.
+static struct { pid_t process; char text[SECRET]; UInt64 until; } gKey;
+
+static UInt64 ticksIn(UInt64 milliseconds) {
+    return mach_absolute_time() + milliseconds * 1000000 * gTimebase.denom / gTimebase.numer;
+}
+
+/// What never changes in it.
+static void prepareShare(TWHead *head) {
+    head->size = sizeof(TWShare);
+    head->numer = gTimebase.numer, head->denom = gTimebase.denom;
+    head->beginning = gBeginning;
+    head->period = (UInt64)(gPeriod >> 64), head->periodRest = (UInt64)gPeriod;
+    head->layout = TW_LAYOUT;
+    head->magic = TW_MAGIC;
+}
+
+/// A memory of zeros that only this process can write to. NULL: that does not work, and `problem` says why.
+static TWShare *newShare(const char *name, int *problem) {
+    // Somebody else has to read it, and he belongs to another user. What is usual in here must not take that
+    // away.
+    const mode_t usual = umask(0);
+    const int file = shm_open(name, O_RDWR | O_CREAT | O_EXCL, 0444);
+    *problem = file < 0 ? errno : 0;
+    umask(usual);
+    if (file < 0) return NULL;
+    void *memory = MAP_FAILED;
+    if (ftruncate(file, sizeof(TWShare)) == 0) {
+        memory = mmap(NULL, sizeof(TWShare), PROT_READ | PROT_WRITE, MAP_SHARED, file, 0);
+    }
+    if (memory == MAP_FAILED) *problem = errno;
+    close(file);
+    if (memory == MAP_FAILED) {
+        shm_unlink(name);
+        return NULL;
+    }
+    // Every page is there before the real-time thread comes.
+    memset(memory, 0, sizeof(TWShare));
+    prepareShare(&((TWShare *)memory)->head);
+    return memory;
+}
+
+/// Whoever still writes into it has looked it up before it was taken away.
+static void freeShare(void *memory) {
+    if (atomic_load(&gSharing) == 0) {
+        munmap(memory, sizeof(TWShare));
+        return;
+    }
+    const dispatch_time_t then = dispatch_time(DISPATCH_TIME_NOW, 20 * (SInt64)NSEC_PER_MSEC);
+    dispatch_after_f(then, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), memory, freeShare);
+}
+
+/// Under `gLock`. From now on the card writes into this one. NULL: into none.
+static void changeShare(TWShare *new, pid_t process) {
+    TWShare *old = gShared.memory;
+    atomic_store(&gShare, new);
+    gShared.memory = new, gShared.process = process;
+    gShared.name[0] = 0;
+    if (!old) return;
+    atomic_store(&old->head.ended, 1);
+    dispatch_async_f(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), old, freeShare);
+}
+
+/// Four times per second while there is a memory: a sign of life for the app. Its own queue, because `gQueue`
+/// may wait for the host.
+static void watchShare(void *nothing) {
+    (void)nothing;
+    os_unfair_lock_lock(&gLock);
+    const TWShare *memory = gShared.memory;
+    const pid_t process = gShared.process;
+    os_unfair_lock_unlock(&gLock);
+    const bool isOurs = memory && refusal(process) == NULL;
+
+    os_unfair_lock_lock(&gLock);
+    // Perhaps there is another one by now. That one is looked at the next time.
+    if (gShared.memory == memory && !isOurs) changeShare(NULL, 0);
+    gShared.isWatched = gShared.memory != NULL;
+    if (gShared.memory) atomic_store_explicit(&gShared.memory->head.beat, mach_absolute_time(),
+                                              memory_order_relaxed);
+    const bool goesOn = gShared.isWatched;
+    os_unfair_lock_unlock(&gLock);
+    if (!goesOn) return;
+    const dispatch_time_t then = dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 4);
+    dispatch_after_f(then, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), NULL, watchShare);
+}
+
+/// Nobody can open it by its name any more. Whoever has it keeps it.
+static void forgetName(void *name) {
+    shm_unlink(name);
+    os_unfair_lock_lock(&gLock);
+    if (strcmp(gShared.name, name) == 0) gShared.name[0] = 0;
+    os_unfair_lock_unlock(&gLock);
+    free(name);
+}
+
+/// Somebody brings back a key, or says that he is done.
+static OSStatus handOver(pid_t process, CFTypeRef value) {
+    if (!value || CFGetTypeID(value) != CFDictionaryGetTypeID()) return kAudioHardwareIllegalOperationError;
+    if (refusal(process)) return kAudioHardwareIllegalOperationError;
+    if (CFDictionaryGetValue(value, CFSTR("end")) == kCFBooleanTrue) {
+        os_unfair_lock_lock(&gLock);
+        if (gShared.process == process) changeShare(NULL, 0);
+        os_unfair_lock_unlock(&gLock);
+        return noErr;
+    }
+    const CFTypeRef key = CFDictionaryGetValue(value, CFSTR("key"));
+    char text[SECRET];
+    if (!key || CFGetTypeID(key) != CFStringGetTypeID()) return kAudioHardwareIllegalOperationError;
+    if (!CFStringGetCString(key, text, sizeof text, kCFStringEncodingASCII)) {
+        return kAudioHardwareIllegalOperationError;
+    }
+    os_unfair_lock_lock(&gLock);
+    const bool isRight = gKey.process == process && mach_absolute_time() < gKey.until
+        && gKey.text[0] && timingsafe_bcmp(gKey.text, text, sizeof text) == 0;
+    // It is good for once, also if it was wrong.
+    memset(&gKey, 0, sizeof gKey);
+    os_unfair_lock_unlock(&gLock);
+    if (!isRight) return kAudioHardwareIllegalOperationError;
+
+    char *name = malloc(sizeof gShared.name);
+    if (!name) return kAudioHardwareUnspecifiedError;
+    strlcpy(name, "/tw.", sizeof gShared.name);
+    makeSecret(name + strlen(name));
+    int problem;
+    TWShare *new = newShare(name, &problem);
+    os_unfair_lock_lock(&gLock);
+    gShared.problem = problem;
+    bool begins = false;
+    if (new) {
+        shareClock(new);
+        atomic_store(&new->head.beat, mach_absolute_time());
+        changeShare(new, process);
+        strlcpy(gShared.name, name, sizeof gShared.name);
+        begins = !gShared.isWatched;
+        gShared.isWatched = true;
+    }
+    os_unfair_lock_unlock(&gLock);
+    if (!new) {
+        free(name);
+        return kAudioHardwareUnspecifiedError;
+    }
+    const dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
+    const dispatch_time_t then = dispatch_time(DISPATCH_TIME_NOW, KEY_MS * (SInt64)NSEC_PER_MSEC);
+    dispatch_after_f(then, queue, name, forgetName);
+    if (begins) dispatch_async_f(queue, NULL, watchShare);
+    return noErr;
+}
+
+/// What `tshr` says to this process. NULL if there was no memory. `isSizeOnly`: nobody gets it, so nothing
+/// secret is used up either.
+static CFDictionaryRef copyShare(pid_t process, bool isSizeOnly) {
+    const char *no = refusal(process);
+    char secret[32] = "";
+    os_unfair_lock_lock(&gLock);
+    const TWShare *memory = gShared.memory;
+    const SInt64 frames = memory ? (SInt64)atomic_load(&memory->head.written) : 0;
+    const bool isOpen = memory != NULL;
+    const SInt32 problem = gShared.problem;
+    const bool hasName = !no && gShared.name[0] && gShared.process == process;
+    if (hasName && !isSizeOnly) {
+        strlcpy(secret, gShared.name, sizeof secret);
+        gShared.name[0] = 0;
+    } else if (!no && !isSizeOnly) {
+        gKey.process = process, gKey.until = ticksIn(KEY_MS);
+        makeSecret(gKey.text);
+        strlcpy(secret, gKey.text, sizeof secret);
+    }
+    os_unfair_lock_unlock(&gLock);
+
+    const CFStringRef text = CFStringCreateWithCString(NULL, no ? no : secret, kCFStringEncodingASCII);
+    const CFNumberRef written = CFNumberCreate(NULL, kCFNumberSInt64Type, &frames);
+    const CFNumberRef number = newNumber(problem);
+    const CFStringRef last = no ? CFSTR("no") : hasName ? CFSTR("name") : CFSTR("key");
+    const void *keys[] = {CFSTR("open"), CFSTR("frames"), CFSTR("problem"), last};
+    const void *values[] = {isOpen ? kCFBooleanTrue : kCFBooleanFalse, written, number, text};
+    const CFDictionaryRef all = newDictionary(keys, values, 4);
+    release(text), release(written), release(number);
+    return all;
+}
+
 // MARK: - Properties
 
 /// A question about a property, and what comes out of it.
 typedef struct {
+    /// Who asks.
+    pid_t process;
     /// Where the value should go, and how much room there is. NULL: the question is only whether it exists
     /// and how large it is.
     void *room;
@@ -850,6 +1195,14 @@ static bool isWanted(AudioClassID class, UInt32 qualifierSize, const void *quali
 ///                   `time`      whole number: ... begins at this time of `mach_absolute_time`. This is the
 ///                               last point of the clock, at most 342 ms old, and exact. The time stamps
 ///                               that a program gets from Core Audio are smoothed
+///   OWN_SHARE     dictionary, may be set by our app only, see "Sharing". Reading gives:
+///                   `open`      boolean: the card writes into a memory for the app
+///                   `frames`    whole number: so many of them so far
+///                   `problem`   number: why the last attempt to make one has failed (errno), or 0
+///                   `no`        string: why whoever asks does not get it. Or, only for the app:
+///                   `key`       string: bring it back within two seconds, as `key`. Then reading gives
+///                   `name`      string, once: what `shm_open` finds it by, for two seconds
+///                               To set it, `end` with true says that the app needs it no longer
 static OSStatus own(AudioObjectPropertySelector what, Question *question) {
     enum {
         NONE = kAudioServerPlugInCustomPropertyDataTypeNone,
@@ -858,7 +1211,7 @@ static OSStatus own(AudioObjectPropertySelector what, Question *question) {
     };
     static const AudioServerPlugInCustomPropertyInfo ALL[] = {
         {OWN_VERSION, STRING, NONE}, {OWN_CONFIG, PROPERTY_LIST, NONE}, {OWN_CLIENTS, PROPERTY_LIST, NONE},
-        {OWN_CLOCK, PROPERTY_LIST, NONE},
+        {OWN_CLOCK, PROPERTY_LIST, NONE}, {OWN_SHARE, PROPERTY_LIST, NONE},
     };
     switch (what) {
         case kAudioObjectPropertyCustomPropertyInfoList:
@@ -871,6 +1224,9 @@ static OSStatus own(AudioObjectPropertySelector what, Question *question) {
         case OWN_CLOCK:
             question->settable = true;
             return giveThing(question, copyClock());
+        case OWN_SHARE:
+            question->settable = true;
+            return giveThing(question, copyShare(question->process, !question->room));
         default: return kAudioHardwareUnknownPropertyError;
     }
 }
@@ -1223,18 +1579,16 @@ static OSStatus abortChange(AudioServerPlugInDriverRef driver, AudioObjectID obj
 
 static Boolean hasProperty(AudioServerPlugInDriverRef driver, AudioObjectID object, pid_t process,
                            const AudioObjectPropertyAddress *address) {
-    (void)process;
-    Question question = {0};
+    Question question = {.process = process};
     return !isForeign(driver) && ask(object, address, 0, NULL, &question) == noErr;
 }
 
 static OSStatus isPropertySettable(AudioServerPlugInDriverRef driver, AudioObjectID object,
                                    pid_t process, const AudioObjectPropertyAddress *address,
                                    Boolean *settable) {
-    (void)process;
     if (isForeign(driver)) return kAudioHardwareBadObjectError;
     if (!settable) return kAudioHardwareIllegalOperationError;
-    Question question = {0};
+    Question question = {.process = process};
     const OSStatus status = ask(object, address, 0, NULL, &question);
     if (status == noErr) *settable = question.settable;
     return status;
@@ -1243,10 +1597,9 @@ static OSStatus isPropertySettable(AudioServerPlugInDriverRef driver, AudioObjec
 static OSStatus getPropertyDataSize(AudioServerPlugInDriverRef driver, AudioObjectID object,
                                     pid_t process, const AudioObjectPropertyAddress *address,
                                     UInt32 qualifierSize, const void *qualifier, UInt32 *size) {
-    (void)process;
     if (isForeign(driver)) return kAudioHardwareBadObjectError;
     if (!size) return kAudioHardwareIllegalOperationError;
-    Question question = {0};
+    Question question = {.process = process};
     const OSStatus status = ask(object, address, qualifierSize, qualifier, &question);
     if (status == noErr) *size = question.size;
     return status;
@@ -1256,10 +1609,9 @@ static OSStatus getPropertyData(AudioServerPlugInDriverRef driver, AudioObjectID
                                 pid_t process, const AudioObjectPropertyAddress *address,
                                 UInt32 qualifierSize, const void *qualifier, UInt32 roomSize,
                                 UInt32 *size, void *room) {
-    (void)process;
     if (isForeign(driver)) return kAudioHardwareBadObjectError;
     if (!size || !room) return kAudioHardwareIllegalOperationError;
-    Question question = {.room = room, .roomSize = roomSize};
+    Question question = {.process = process, .room = room, .roomSize = roomSize};
     const OSStatus status = ask(object, address, qualifierSize, qualifier, &question);
     if (status == noErr) *size = question.size;
     return status;
@@ -1269,11 +1621,10 @@ static OSStatus setPropertyData(AudioServerPlugInDriverRef driver, AudioObjectID
                                 pid_t process, const AudioObjectPropertyAddress *address,
                                 UInt32 qualifierSize, const void *qualifier, UInt32 size,
                                 const void *value) {
-    (void)process;
     if (isForeign(driver)) return kAudioHardwareBadObjectError;
     union Value { Float64 rate; AudioStreamBasicDescription format; CFTypeRef thing; UInt32 number; };
     union Value current, new = {0};
-    Question question = {0};
+    Question question = {.process = process};
     OSStatus status = ask(object, address, qualifierSize, qualifier, &question);
     if (status != noErr) return status;
     if (!question.settable) return kAudioHardwareUnsupportedOperationError;
@@ -1284,13 +1635,15 @@ static OSStatus setPropertyData(AudioServerPlugInDriverRef driver, AudioObjectID
     switch (address->mSelector) {
         case OWN_CONFIG: return configure(new.thing);
         case OWN_CLOCK: return steer(new.thing);
+        case OWN_SHARE: return handOver(process, new.thing);
         // There is one rate, and one format for each number of channels. A program may only set what is
         // already true.
         case kAudioDevicePropertyNominalSampleRate:
             return new.rate == (Float64)RATE ? noErr : kAudioHardwareIllegalOperationError;
         case kAudioStreamPropertyVirtualFormat:
         case kAudioStreamPropertyPhysicalFormat:
-            question = (Question){.room = &current, .roomSize = sizeof current};
+            question = (Question){.process = process, .room = &current,
+                                   .roomSize = sizeof current};
             if ((status = ask(object, address, 0, NULL, &question)) != noErr) return status;
             new.format.mReserved = 0;
             return memcmp(&new, &current, size) == 0 ? noErr : kAudioDeviceUnsupportedFormatError;
@@ -1329,7 +1682,7 @@ static OSStatus startIO(AudioServerPlugInDriverRef driver, AudioObjectID object,
     // The first program brings both rings into memory: this device writes into the one and reads from the
     // other. It does that without the lock, because it takes a moment. Old sound would not come back without
     // it either. The clock goes on, and every number of a frame comes only once.
-    if (atomic_load(&gRunning[device]) == 0) empty(gRings[CARD]), empty(gRings[BACK]);
+    if (atomic_load(&gRunning[device]) == 0) empty(gRings[CARD]), empty(gRings[BACK]), emptyShare();
     status = lockDevice(driver, object, &device, &state);
     if (status != noErr) return status;
     atomic_fetch_add(&gRunning[device], 1);
@@ -1428,8 +1781,9 @@ static OSStatus doOperation(AudioServerPlugInDriverRef driver, AudioObjectID obj
     SInt64 frame;
     const AudioTimeStamp *time = in ? &cycle->mInputTime : &cycle->mOutputTime;
     if (!state.ready || !frameNumber(time->mSampleTime, &frame)) return noErr;
-    if (in) get(gRings[device == CARD ? BACK : CARD], frame, frames, state.channels, buffer);
+    if (in) twGet(gRings[device == CARD ? BACK : CARD], frame, frames, state.channels, buffer);
     else put(gRings[device], frame, frames, state.channels, buffer);
+    if (out && device == CARD) share(frame, frames, state.channels, buffer);
     return noErr;
 }
 

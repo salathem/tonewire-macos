@@ -159,6 +159,7 @@ private let app = URL(filePath: #filePath).deletingLastPathComponent().appending
     var cueVolume: Double?
     var clockDevice, clockDeviceName: String?
     var asksFirst = true
+    var usesMicrophone = false
 }
 
 /// Everything that somebody can click, without a window.

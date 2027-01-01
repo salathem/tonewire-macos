@@ -99,6 +99,10 @@ protocol AppMemory: AnyObject {
     var clockDeviceName: String? { get set }
     /// Whether somebody is asked before sound goes out in a new network. **If nobody can read it, it asks.**
     var asksFirst: Bool { get set }
+    /// The sound should come through the microphone, as before version 0.4.0. There is no switch for it in the
+    /// window, because nobody needs it who does not want to compare both ways:
+    /// `defaults write org.tonewire.mac usesMicrophone -bool true`, and then restart Tonewire.
+    var usesMicrophone: Bool { get }
 }
 
 final class UserMemory: AppMemory {
@@ -109,6 +113,7 @@ final class UserMemory: AppMemory {
         get { defaults.object(forKey: "asksFirst") as? Bool ?? true }
         set { store(newValue, "asksFirst") }
     }
+    var usesMicrophone: Bool { defaults.bool(forKey: "usesMicrophone") }
     var hasAskedAboutLogin: Bool {
         get { defaults.bool(forKey: "hasAskedAboutLogin") }
         set { store(newValue, "hasAskedAboutLogin") }

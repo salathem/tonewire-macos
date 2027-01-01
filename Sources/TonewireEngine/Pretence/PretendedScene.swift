@@ -79,6 +79,9 @@ public enum PretendedScene: String, CaseIterable, Sendable {
             default: .granted
             }
             content.answer = nil
+            // Only whoever still needs the microphone is asked for it.
+            content.way = [.microphoneQuestion, .microphoneDenied].contains(self)
+                ? .microphone(.olderCard) : .shared
             content.failure = self == .cardFails ? -66_748 : nil
             content.programs = [Program(process: 0, bundle: "com.apple.Music")]
         }

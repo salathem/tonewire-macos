@@ -31,6 +31,8 @@ public final class PretendedNetwork: Sendable {
 
         // What a test wants to know.
         var outlets = 0
+        /// Where the last one of them sends.
+        var interface: String?
         /// All that have begun and not ended.
         var open: Set<Int> = []
         var sources: [UInt64: any BlockSource] = [:]
@@ -69,6 +71,7 @@ public final class PretendedNetwork: Sendable {
     func open(_ interface: String, _ isAllowed: @escaping @Sendable () -> Bool) -> any StreamOutlet {
         let number = change { content in
             content.outlets += 1
+            content.interface = interface
             content.open.insert(content.outlets)
             return content.outlets
         }

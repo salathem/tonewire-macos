@@ -3,6 +3,7 @@
 
 import Foundation
 import TonewireCore
+import TonewireNet
 
 /// Where the `Setup` and the `Incoming` streams are stored: files that a person can read.
 public struct SetupStore: Sendable {
@@ -103,6 +104,22 @@ public struct SetupStore: Sendable {
             // Either all of it or nothing, even if the power fails right now.
             try new.write(to: file, options: .atomic)
         } catch { throw Failure() }
+    }
+
+    /// Where this program was when it ended, for the next one, see `LeftPlace`.
+    private var left: URL { folder.appending(path: "left.json") }
+
+    public func leave(_ place: LeftPlace?) {
+        // An old one must not stay.
+        try? FileManager.default.removeItem(at: left)
+        guard let place, let data = try? JSONEncoder().encode(place) else { return }
+        try? data.write(to: left, options: .atomic)
+    }
+
+    /// It only counts once.
+    public func takeLeft() -> LeftPlace? {
+        defer { try? FileManager.default.removeItem(at: left) }
+        return (try? Data(contentsOf: left)).flatMap { try? JSONDecoder().decode(LeftPlace.self, from: $0) }
     }
 
     /// Somebody has given a name, but the card does not have it yet. Perhaps the card is only installed

@@ -39,8 +39,11 @@
 "cardFailsText" = "Starte diesen Mac neu, wenn es eine Minute lang so bleibt.";
 "audioSystemHangsTitle" = "Der Ton von macOS hängt";
 "audioSystemHangsText" = "Starte diesen Mac neu.";
-"noInterfaceTitle" = "Der Netzwerk-Anschluss fehlt";
-"noInterfaceText" = "Steck «%@» wieder ein.";
+"adapterMissing" = "Der Netzwerkadapter «%@» fehlt. Wähl einen anderen.";
+"adapterGone" = "Der Netzwerkadapter «%@» fehlt. Steck ihn wieder ein.";
+"adapterTake" = "Diesen nehmen";
+"noInterfaceTitle" = "Der Netzwerkadapter fehlt";
+"noInterfaceText" = "Steck «%@» wieder ein, oder wähl einen anderen.";
 "noCableTitle" = "Keine Verbindung zum Netz";
 "noCableText" = "Prüf das Netzwerkkabel bei «%@».";
 "noAddressTitle" = "Keine Adresse im Netz";
@@ -235,7 +238,7 @@
 "askFirstOff" = "Ausschalten";
 "menuRestart" = "Tonewire neu starten";
 "restartTitle" = "Tonewire neu starten?";
-"restartText" = "Der Ton setzt etwa 15 Sekunden aus.";
+"restartText" = "Der Ton setzt 15 bis 20 Sekunden aus.";
 "restartListeningText" = "Der Ton setzt einige Sekunden aus.";
 "restartButton" = "Neu starten";
 "menuAbout" = "Über Tonewire";
@@ -243,6 +246,10 @@
 "aboutVersion" = "Version %1$@ (Build %2$@)";
 "aboutCard" = "Soundkarte: Fassung %ld";
 "aboutNoCard" = "Soundkarte: nicht da";
+"aboutShared" = "Holt den Ton ohne Mikrofon.";
+"aboutOlderCard" = "Braucht das Mikrofon, weil die Soundkarte älter ist. Installiere Tonewire neu.";
+"aboutChosen" = "Holt den Ton über das Mikrofon, weil es so eingestellt ist.";
+"aboutMicrophone" = "Braucht das Mikrofon. Der direkte Weg geht hier nicht, das Protokoll sagt warum.";
 "aboutSource" = "Quelltext auf GitHub";
 "aboutLicense" = "Apache-Lizenz 2.0";
 "aboutDiary" = "Protokoll zeigen";

@@ -39,8 +39,11 @@
 "cardFailsText" = "Restart this Mac if it stays like this for a minute.";
 "audioSystemHangsTitle" = "The sound of macOS hangs";
 "audioSystemHangsText" = "Restart this Mac.";
-"noInterfaceTitle" = "The network port is missing";
-"noInterfaceText" = "Plug in “%@” again.";
+"adapterMissing" = "The network adapter “%@” is missing. Choose another one.";
+"adapterGone" = "The network adapter “%@” is missing. Plug it in again.";
+"adapterTake" = "Use This One";
+"noInterfaceTitle" = "The network adapter is missing";
+"noInterfaceText" = "Plug in “%@” again, or choose another one.";
 "noCableTitle" = "No connection to the network";
 "noCableText" = "Check the network cable at “%@”.";
 "noAddressTitle" = "No address in the network";
@@ -235,7 +238,7 @@
 "askFirstOff" = "Turn off";
 "menuRestart" = "Restart Tonewire";
 "restartTitle" = "Restart Tonewire?";
-"restartText" = "The sound will pause for about 15 seconds.";
+"restartText" = "The sound will pause for 15 to 20 seconds.";
 "restartListeningText" = "The sound will pause for a few seconds.";
 "restartButton" = "Restart";
 "menuAbout" = "About Tonewire";
@@ -243,6 +246,10 @@
 "aboutVersion" = "Version %1$@ (build %2$@)";
 "aboutCard" = "Sound card: version %ld";
 "aboutNoCard" = "Sound card: not there";
+"aboutShared" = "Takes the sound without a microphone.";
+"aboutOlderCard" = "Needs the microphone, because the sound card is older. Install Tonewire again.";
+"aboutChosen" = "Takes the sound through the microphone, because it is set up that way.";
+"aboutMicrophone" = "Needs the microphone. The direct way does not work here, and the log says why.";
 "aboutSource" = "Source code on GitHub";
 "aboutLicense" = "Apache License 2.0";
 "aboutDiary" = "Show the log";

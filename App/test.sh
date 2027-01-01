@@ -22,6 +22,8 @@ fail() { echo "FAILED: $1"; exit 1; }
 card() {
     local -a build=(--scratch-path "${TONEWIRE_SCRATCH:-$PWD/.build}/card" --product CardTest)
     Driver/build.sh "$B" || fail "The driver"
+    # Another one that gives its sound to the test. It must never be installed.
+    TONEWIRE_TRUSTS_ITSELF=1 Driver/build.sh "$B/trusting" || fail "The driver"
     nice -n 12 swift build -j 3 $build > "$B/card.log" 2>&1 || {
         grep -aE "error:" "$B/card.log" | sort -u | head
         fail "The test does not compile"
@@ -32,12 +34,17 @@ card() {
     local elsewhere='undefined.*\(from (CoreAudio|AudioToolbox|AudioUnit|AVFAudio)\)'
     local real=$(nm -m "$program" | grep -E "$elsewhere")
     [ -z "$real" ] || { echo "$real"; fail "This would call the real Core Audio"; }
-    "$program" "$B/Tonewire.driver" > "$B/card.txt" 2>&1
+    "$program" "$B/Tonewire.driver" shared > "$B/card.txt" 2>&1
     [ $? = 3 ] && grep -q "^REFUSED: com.apple.audio" "$B/card.txt" || fail "Without the cage it must refuse"
     echo "ok: without the cage it refuses to do anything"
     local cage='(version 1)(allow default)(deny mach-lookup (global-name-regex #"^com\.apple\.audio\."))'
-    sandbox-exec -p "$cage" perl -e 'alarm shift; exec @ARGV' 120 "$program" "$B/Tonewire.driver" \
-        || fail "The engine and the driver do not fit together"
+    local way driver
+    for way driver in shared "$B/trusting/Tonewire.driver" microphone "$B/Tonewire.driver" \
+        chosen "$B/trusting/Tonewire.driver"; do
+        echo "-- $way"
+        sandbox-exec -p "$cage" perl -e 'alarm shift; exec @ARGV' 240 "$program" "$driver" $way \
+            || fail "The engine and the driver do not fit together ($way)"
+    done
 }
 [ -n "$PART" ] && [ "$PART" != card ] || card
 [ "$PART" != card ] || exit 0

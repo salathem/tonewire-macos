@@ -5,7 +5,10 @@
 // this shows whether they fit together, without installing anything and without any audio device. The network
 // only pretends, and nothing is sent.
 //
-//   CardTest <Tonewire.driver>
+//   CardTest <Tonewire.driver> shared       the driver trusts this program, so its sound comes without a
+//                                           microphone
+//   CardTest <Tonewire.driver> microphone   the driver as it is installed. It does not trust this program
+//   CardTest <Tonewire.driver> chosen       the driver would trust it, but somebody wants the microphone
 //
 // 0: everything is right. 1: something is wrong. 3: it could have reached the real Core Audio, so it did
 // nothing.
@@ -22,7 +25,9 @@ import TonewireCore
 import TonewireNet
 
 setvbuf(stdout, nil, _IOLBF, 0)
-guard CommandLine.arguments.count == 2 else { exit(1) }
+guard CommandLine.arguments.count == 3 else { exit(1) }
+/// Nothing but the way of the sound may be different.
+let isShared = CommandLine.arguments[2] == "shared"
 
 // MARK: - Certainty
 
@@ -97,20 +102,39 @@ final class Music {
         let channels = Atomic(0)
     }
 
+    /// When it begins to sound, by the clock of the audio system. 0: it has not yet.
+    private final class Beginning: Sendable {
+        let isLoud = Atomic(true)
+        let time = Atomic<Int64>(0)
+    }
+
     private let device: AudioObject
     private let procedure: AudioDeviceIOProcID
     private let heard: Heard
+    private let beginning: Beginning
+    /// When the first frame is heard that is not silent.
+    var began: Int64 { beginning.time.load(ordering: .relaxed) }
+    func begin() { beginning.isLoud.store(true, ordering: .relaxed) }
 
-    init() {
+    /// `isLoud`: otherwise it is silent until `begin`.
+    init(isLoud: Bool = true) {
+        let beginning = Beginning()
+        beginning.isLoud.store(isLoud, ordering: .relaxed)
         guard let device = Self.card else { fatalError("There is no card") }
         var procedure: AudioDeviceIOProcID?
         let heard = Heard()
         let status = AudioDeviceCreateIOProcIDWithBlock(&procedure, device.id, nil) {
-            _, input, _, output, _ in
+            _, input, _, output, time in
+            let isLoud = beginning.isLoud.load(ordering: .relaxed)
+            if isLoud, beginning.time.load(ordering: .relaxed) == 0 {
+                beginning.time.store(HostClock.time(ofTicks: time.pointee.mHostTime), ordering: .relaxed)
+            }
             for buffer in UnsafeMutableAudioBufferListPointer(output) {
                 let channels = Int(buffer.mNumberChannels)
                 guard let samples = buffer.mData?.assumingMemoryBound(to: Float.self) else { continue }
-                for i in 0..<Int(buffer.mDataByteSize) / 4 { samples[i] = Self.value(i % channels) }
+                for i in 0..<Int(buffer.mDataByteSize) / 4 {
+                    samples[i] = isLoud ? Self.value(i % channels) : 0
+                }
             }
             let buffer = input.pointee.mBuffers
             guard let samples = buffer.mData?.assumingMemoryBound(to: Float.self) else { return }
@@ -120,7 +144,7 @@ final class Music {
             heard.channels.store(channels, ordering: .relaxed)
         }
         guard status == noErr, let procedure else { fatalError("It cannot be opened") }
-        (self.device, self.procedure, self.heard) = (device, procedure, heard)
+        (self.device, self.procedure, self.heard, self.beginning) = (device, procedure, heard, beginning)
         check(AudioDeviceStart(device.id, procedure) == noErr, "It cannot be started")
     }
 
@@ -206,7 +230,7 @@ let card = TonewireCard(TonewireCard.Access(
         questions.add(1, ordering: .relaxed)
         permission.withLock { $0 = .granted }
         answered()
-    }))
+    }), usesMicrophone: CommandLine.arguments[2] == "chosen")
 /// What the card should follow. It does not exist either.
 let desk = PretendedDesk()
 func newEngine() -> Engine {
@@ -261,6 +285,130 @@ func add(_ engine: Engine, _ number: Int, _ channels: Int) throws {
         "Stream \(number)", group: "239.69.60.\(number)", port: 5004, format: .l24, channels: channels)
 }
 
+@Sendable func back() -> AudioObject? {
+    AudioObject.system.find(kAudioHardwarePropertyTranslateUIDToDevice, TonewireCard.back)
+}
+let share: AudioObjectPropertySelector = 0x7473_6872
+/// What the driver says about the shared memory.
+func sharing(_ what: String) -> Any? { (back()?.thing(share) as? [String: Any])?[what] }
+/// So many blocks are open at the card and at the back, if the engine takes what programs play. Without a
+/// microphone it opens none for that.
+func areOpen(_ blocks: Int) -> Bool { standInBlocks() == blocks - (isShared ? 1 : 0) }
+
+let way: SoundWay = switch CommandLine.arguments[2] {
+case "shared": .shared
+case "chosen": .microphone(.chosen)
+default: .microphone(.refused("the sound card has no certain signature"))
+}
+
+/// What the sender would do: it takes a millisecond after the other. After two seconds the music begins. The
+/// result is how late the card says that the sound was, how late it really was, both in milliseconds, and how
+/// often it was missing.
+func send(
+    _ toNetwork: CardToNetwork, _ music: Music
+) -> (delay: Double, real: Double, dropouts: Int, last: Float) {
+    let seconds = 5
+    let room = UnsafeMutablePointer<Float>.allocate(capacity: 48)
+    defer { room.deallocate() }
+    var (time, dropouts, heard) = (HostClock.now, 0, Int64(0))
+    for millisecond in 0..<seconds * 1000 {
+        // Until then it looks how much it needs.
+        if millisecond == 2000 {
+            dropouts = toNetwork.status.dropouts
+            music.begin()
+        }
+        mach_wait_until(HostClock.ticks(at: time + 1_000_000))
+        guard toNetwork.bridge.beginReading() else { fatalError("Somebody else reads") }
+        toNetwork.bridge.find(frames: 48, at: time, now: HostClock.now)
+        toNetwork.bridge.read(0, into: room, stride: 1)
+        toNetwork.bridge.endReading()
+        if heard == 0, let first = (0..<48).first(where: { room[$0] > Music.value(0) / 2 }) {
+            heard = time + Int64(first) * 1_000_000 / 48
+        }
+        time += 1_000_000
+    }
+    let status = toNetwork.status
+    let real = Double(heard - music.began) / 1e6
+    return (Double(status.delay ?? -1) / 1e6, real, status.dropouts - dropouts, room[47])
+}
+
+/// Only the card and the way of the sound, without an engine. Both ways should take as long as somebody
+/// wants, and nothing may be missing.
+func measure(_ milliseconds: Double, frames: Int) throws {
+    let music = Music(isLoud: false)
+    let toNetwork = CardToNetwork(rate: 48_000, channels: 2)!
+    toNetwork.isMinimumExact = true
+    toNetwork.minimumDelay = Int64(milliseconds * 1e6) - 1_000_000
+    toNetwork.connect(0, to: NetworkChannel(slot: 0, channel: 0)!)
+    _ = card.look()
+    // If the driver refuses it, the next attempt takes the microphone.
+    do { try card.open(channels: 2, frames: frames, into: toNetwork) } catch {
+        check(card.look().way == way, "It takes another way: \(card.look().way)")
+        try card.open(channels: 2, frames: frames, into: toNetwork)
+    }
+    let (delay, real, dropouts, last) = send(toNetwork, music)
+    card.close(.toNetwork)
+    music.stop()
+    let measured = (real + 1).formatted(.number.precision(.fractionLength(2)))
+    print("    \(milliseconds) ms with blocks of \(frames): \(measured) ms, \(dropouts) dropouts")
+    check(abs(last - Music.value(0)) < 1e-4, "Something else comes: \(last)")
+    // What it says is true, whichever way the sound has come. A millisecond more is the packet.
+    check(abs(real - delay) < 0.1, "It takes \(real + 1) ms, and not \(delay + 1)")
+    // The imitated audio system has no real-time threads, and its blocks always have 512 frames.
+    guard isShared else { return }
+    check(abs(delay + 1 - milliseconds) < 0.1 && dropouts == 0, "It takes longer, or breaks off")
+}
+
+/// The memory ends again and again, as if the driver had died. It goes on, and if that does not help, it takes
+/// the microphone.
+@MainActor func withoutMicrophone(_ engine: Engine) throws {
+    check(engine.report.way == .shared, "It does not begin without a microphone")
+    for _ in 0..<2 {
+        let blocks = card.blocks(.toNetwork)
+        _ = back()?.set(share, to: ["end": true] as CFDictionary)
+        check(sharing("open") as? Bool == false, "It does not end")
+        expect("It does not notice that nothing comes any more") { sharing("open") as? Bool == true }
+        expectSound(engine, 32)
+        expect("No blocks") { card.blocks(.toNetwork) > blocks + 10 }
+        check(engine.report.way == .shared && questions.load(ordering: .relaxed) == 0, "It gives up too soon")
+        sleep(1)
+    }
+    print("ok: the shared memory ends, and two seconds later there is a new one")
+
+    permission.withLock { $0 = .undecided }
+    let isOver = Atomic(false)
+    Thread.detachNewThread {
+        while !isOver.load(ordering: .relaxed) {
+            _ = back()?.set(share, to: ["end": true] as CFDictionary)
+            usleep(20_000)
+        }
+    }
+    expect("It does not take the other way: \(engine.report)") {
+        if case .microphone = engine.report.way { true } else { false }
+    }
+    expectSound(engine, 32)
+    check(questions.load(ordering: .relaxed) == 1 && engine.report.light == .green, "\(engine.report.light)")
+    isOver.store(true, ordering: .relaxed)
+    print("ok: nothing ever comes into the shared memory: it asks for the microphone, and everything goes on")
+
+    // After a restart of the audio system there may be another driver. So it tries it once more.
+    standInRestart()
+    expect("The card does not come back") { Music.card != nil }
+    music = Music()
+    expectSound(engine, 32)
+    check(engine.report.way == .shared, "It never tries it again")
+    print("ok: after a restart of the audio system it tries again without a microphone")
+}
+
+check(card.look().driver?.version == 3, "The driver is another one")
+for (milliseconds, frames) in isShared ? [(3, 32), (5, 64), (10, 128), (20, 256)] : [(50, 512)] {
+    permission.withLock { $0 = .granted }
+    try measure(Double(milliseconds), frames: frames)
+    permission.withLock { $0 = .undecided }
+}
+check(standInBlocks() == 0, "Something is still open")
+print("ok: the sound takes as long as somebody wants")
+
 let engine = newEngine()
 expect("The engine does not see the driver") { engine.report.cardName == "Tonewire" }
 check(engine.report.light == .orange(.notSetUp) && engine.report.hasCard, "It is not set up yet")
@@ -268,11 +416,13 @@ check(standInBlocks() == 0, "It opens something although nobody has set it up")
 
 try engine.change(to: setup("Hall", 2))
 expect("It does not begin") { engine.report.light == .green }
-check(questions.load(ordering: .relaxed) == 1, "It must ask once")
+check(questions.load(ordering: .relaxed) == (isShared ? 0 : 1), "It must ask once, or never")
+check(engine.report.way == way, "The sound comes another way: \(String(describing: engine.report.way))")
+check(sharing("open") as? Bool == isShared, "The card does not share its sound, or it does without reason")
 expect("The card does not get its name") { nameOfCard() == "Hall" && !store.hasNewName }
 check(engine.report.programs.isEmpty && !engine.report.isCardOutdated, "Nobody plays, and the driver is new")
-check(standInBlocks() == 1, "It must open the back once, and nothing else")
-print("ok: the first setup: it asks for permission, opens the back, and the card gets its name")
+check(areOpen(1), "It must open the back once, or nothing at all")
+print("ok: the first setup: \(isShared ? "nobody is asked" : "it asks once"), and the card gets its name")
 
 var music = Music()
 expectSound(engine, 2)
@@ -281,14 +431,14 @@ expect("It does not see who plays") {
 }
 expect("It does not hear anything") { engine.report.isSounding }
 expectInputs(engine, music)
-check(standInBlocks() == 2, "Nobody wants anything from the network, but the inputs are open")
+check(areOpen(2), "Nobody wants anything from the network, but the inputs are open")
 print("ok: a program plays, and both channels arrive in their place")
 
 for channels in [8, 64, 16, 4] {
     try engine.change(to: setup("Hall", channels))
     expectSound(engine, channels)
     expect("It does not go on") { engine.report.light == .green && engine.report.cardName == "Hall" }
-    check(standInBlocks() == 2, "Only the engine and the program are there")
+    check(areOpen(2), "Only the engine and the program are there")
 }
 print("ok: 8, 64, 16 and 4 channels while a program plays")
 
@@ -296,7 +446,7 @@ print("ok: 8, 64, 16 and 4 channels while a program plays")
 let before = card.blocks(.toNetwork)
 try add(engine, 1, 2)
 expectInputs(engine, music)
-check(standInBlocks() == 3 && card.blocks(.toNetwork) > before, "Both sides must be open")
+check(areOpen(3) && card.blocks(.toNetwork) > before, "Both sides must be open")
 try add(engine, 2, 1)
 expectInputs(engine, music)
 expectSound(engine, 4)
@@ -325,7 +475,7 @@ for (delay, frames) in [(3, 32), (50, 256), (10, 128)] {
     expect("No blocks of \(frames) for \(delay) ms") { standInWantedFrames() == frames }
     expectInputs(engine, music)
     expectSound(engine, 4)
-    check(standInBlocks() == 3 && engine.report.light == .green, "\(engine.report.light)")
+    check(areOpen(3) && engine.report.light == .green, "\(engine.report.light)")
 }
 print("ok: other delays, with blocks that fit")
 
@@ -333,7 +483,7 @@ print("ok: other delays, with blocks that fit")
 try engine.remove(0)
 try engine.remove(1)
 expectInputs(engine, music)
-expect("The inputs are still open, but nobody needs them") { standInBlocks() == 2 }
+expect("The inputs are still open, but nobody needs them") { areOpen(2) }
 try engine.change(to: setup("Hall", 64))
 for number in 1...8 { try add(engine, number, 8) }
 expectInputs(engine, music)
@@ -345,7 +495,7 @@ check(engine.incoming.streams.count == 7 && music.inputs[24...31].allSatisfy { $
 print("ok: 64 channels in both directions, and one stream in the middle goes")
 
 // The card runs as fast as a network, 100 millionths faster than this computer. Everything plays on.
-check(card.look().driver?.version == 2 && card.clock() != nil, "The driver does not say where its clock is")
+check(card.look().driver?.version == 3 && card.clock() != nil, "The driver does not say where its clock is")
 check(!engine.report.isCardLed && clockOfDriver("led") == 0, "Somebody leads the card although nobody should")
 let beginning = HostClock.now
 let ahead = 100.0
@@ -413,7 +563,8 @@ music = Music()
 expectSound(engine, 64)
 expectInputs(engine, music)
 expect("It does not go on") { engine.report.light == .green }
-check(standInBlocks() == 3, "Something from before is still open")
+check(areOpen(3), "Something from before is still open")
+check(engine.report.way == way, "It takes another way after that")
 check(Music.card != old, "It should have another number")
 print("ok: the audio system starts anew, and the engine opens both sides again")
 
@@ -434,7 +585,9 @@ permission.withLock { $0 = .undecided }
 try engine.change(to: setup("Stage", 64, sends: false))
 expect("It does not listen") { engine.report.light == .green && !engine.report.isSending }
 expectInputs(engine, music)
-check(standInBlocks() == 2 && questions.load(ordering: .relaxed) == 1, "It takes sound although it must not")
+let asked = questions.load(ordering: .relaxed)
+check(standInBlocks() == 2 && asked == (isShared ? 0 : 1), "It takes sound although it must not")
+check(sharing("open") as? Bool == false, "The card still shares its sound, although nobody wants it")
 check(network.now.open.isEmpty, "Something still goes out")
 print("ok: it only listens, and asks for nothing")
 
@@ -457,6 +610,8 @@ check(Music.card == number && nameOfCard() == "Tonewire", "Only a new setup may 
 expect("It does not say which name the card has") { next.report.cardName == "Tonewire" }
 check(next.report.light == .green, "\(next.report.light)")
 print("ok: at any other time it only changes the channels, and never the name. The streams are still there")
+
+if isShared { try withoutMicrophone(next) }
 
 music.stop()
 expect("It does not notice that nobody plays any more") {

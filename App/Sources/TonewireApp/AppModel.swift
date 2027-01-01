@@ -82,6 +82,9 @@ import TonewireNet
     var cueDevice: String? { didSet { if cueDevice != oldValue { chooseCue() } } }
     var cueVolume: Double { didSet { if cueVolume != oldValue { storeCueVolume() } } }
 
+    /// Instead of the network adapter that is missing. Nothing happens until somebody takes it.
+    var adapterChoice: WiredInterface.ID?
+
     /// Only on the page for the networks.
     var networkDrafts: [NetworkDraft] = []
     /// The way to the networks is under «More», and the way back ends there again.
@@ -170,6 +173,7 @@ import TonewireNet
         // Only what is really new: otherwise the whole window would be drawn again every time.
         if new != report { report = new }
         if case let new = SetupFacts(new), new != facts { facts = new }
+        lookAtAdapters()
         let playing = names.text(report.programs)
         if playing != programs { programs = playing }
         if report.isSounding, !memory.hasEverPlayed { memory.hasEverPlayed = true }
@@ -227,6 +231,23 @@ import TonewireNet
         }
         seen.stalls = min(seen.stalls, report.gaps?.stalls ?? 0)
         seen.leftOut = min(seen.leftOut, report.gaps?.missing ?? 0)
+    }
+
+    /// The only one with a cable is suggested. What somebody has chosen stays, as long as it is there.
+    private func lookAtAdapters() {
+        let missing = report.missingAdapter
+        if let missing, missing.others.contains(where: { $0.id == adapterChoice }) { return }
+        let new = missing?.suggestion?.id
+        if new != adapterChoice { adapterChoice = new }
+    }
+
+    /// Instead of the one that is missing. Nothing works right now, so nobody has to be asked.
+    func takeAdapter() {
+        guard let missing = report.missingAdapter,
+              let chosen = missing.others.first(where: { $0.id == adapterChoice })
+        else { return }
+        do { try engine.change(to: chosen) } catch { notice = .notSaved }
+        look(after: 0)
     }
 
     private static func fall(_ bars: [Double], to levels: [Float], after seconds: Double) -> [Double] {
@@ -834,9 +855,12 @@ struct SetupFacts: Equatable {
     var isUsed: Bool
     /// The stream on the last inputs.
     var last: IncomingStream?
+    /// macOS will ask for it, because the card cannot share its sound in another way.
+    var needsMicrophone: Bool
 
     init(_ report: Report) {
         (hasCard, cardName) = (report.hasCard, report.cardName)
         (isUsed, last) = (!report.programs.isEmpty, report.incoming.last?.stream)
+        needsMicrophone = if case .microphone = report.way { true } else { false }
     }
 }

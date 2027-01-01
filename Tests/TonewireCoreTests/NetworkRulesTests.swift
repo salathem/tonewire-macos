@@ -494,10 +494,51 @@ import TonewireTestSupport
             place.knownAfter = late
             world.plug(into: place)
             world.run(late + 0.5)
-            #expect(world.sent.count <= Int(late * 2), "\(late)")
+            // Our address fits into the network of the no, so it waits until it is certain. But a router that
+            // says nothing for a minute is as if there were none.
+            #expect(world.sent.count <= max(0, Int((late - 60) * 2) + 1), "\(late)")
             world.forget()
             world.run(300)
             #expect(world.sent.isEmpty && !world.rules.maySend, "\(late)")
+        }
+    }
+
+    @Test("Without asking, it only waits where a «no» could count. Everywhere else it sends at once")
+    func waitsOnlyInDoubt() {
+        for (ours, mask, waits) in [
+            ("192.0.2.7", "255.255.255.0", true), ("192.0.2.99", "255.255.255.0", true),
+            // The system does not know yet how large the network is.
+            ("192.0.2.7", "0.0.0.0", true), ("198.51.100.7", "255.255.255.0", false),
+        ] {
+            let world = World()
+            world.plug(into: home)
+            world.run(10)
+            _ = world.rules.answer(sends: false)
+            world.rules.asksFirst = false
+            world.plug(into: nil)
+            world.run(100)
+            world.forget()
+            // Another network, with another router.
+            world.plug(into: Place(ours: ours, mask: mask, router: 5, knownAfter: 4))
+            world.run(3)
+            #expect(world.sent.isEmpty == waits && world.rules.state == .recognising, "\(ours)")
+            world.run(10)
+            #expect(world.rules.maySend && world.rules.here?.sends == nil, "\(ours)")
+        }
+        // Whoever has never said no anywhere never waits.
+        let world = World()
+        world.rules.asksFirst = false
+        world.plug(into: Place(router: 5, knownAfter: 30))
+        world.run(0.5)
+        #expect(world.sent.count == 1)
+        func network(_ range: String) -> KnownNetwork {
+            KnownNetwork(id: "a", hasRouter: true, range: range, lastSeen: 0)
+        }
+        let ours = address("192.0.2.7")
+        #expect(network("192.0.0.0/16").mayContain(ours) && !network("192.0.2.8/29").mayContain(ours))
+        #expect(network("192.0.2.7/32").mayContain(ours) && !network("192.0.2.6/32").mayContain(ours))
+        for unknown in ["", "192.0.2.0", "192.0.2.0/", "192.0.2.0/33", "x/24", "198.51.100.0/0"] {
+            #expect(network(unknown).mayContain(ours), "\(unknown)")
         }
     }
 
@@ -686,5 +727,92 @@ import TonewireTestSupport
             world.run(93)
             #expect(world.rules.maySend && world.rules.here?.id == id, "\(round)")
         }
+    }
+    /// A computer that has never been told by macOS who its router is, and hears nothing new from it. That is
+    /// what we have seen with a console that came last.
+    private func lateConsole() -> (world: World, place: Place, id: String) {
+        let world = World()
+        var place = home
+        place.heardAfter = 2
+        world.plug(into: place)
+        world.run(5)
+        _ = world.rules.answer(sends: true)
+        return (world, place, world.rules.here!.id)
+    }
+
+    @Test("Begun anew: it goes on at once where it was, although the router says nothing new")
+    func resumes() throws {
+        // Without a hint it takes a minute, and then it asks. That was so until version 0.3.3.
+        let (old, _, _) = lateConsole()
+        #expect(old.rules.isProven)
+        try old.restart()
+        old.run(59)
+        #expect(old.sent.isEmpty && old.rules.state == .recognising)
+        old.run(3)
+        #expect(old.isAsking)
+
+        let (world, place, id) = lateConsole()
+        let left = world.now
+        try world.restart()
+        world.run(0)
+        world.rules.resume(id, address(place.ours), left: left, isSameCable: true)
+        #expect(!world.rules.isProven)
+        world.run(0.5)
+        #expect(world.sent.count == 1 && world.rules.here?.id == id && world.rules.isProven)
+        // And it stays there, because the cable was in all the time.
+        world.run(600)
+        #expect(world.sent.count == 1201 && world.rules.here?.id == id && world.rules.connection == 1)
+        // Another router answers after all. Then it is over at once.
+        var other = place
+        (other.router, other.heardAfter) = (9, 601)
+        world.plug(into: other)
+        world.forget()
+        world.run(603)
+        #expect(!world.rules.maySend && world.isAsking && world.rules.connection == 2)
+    }
+
+    @Test("Begun anew, but the cable may have been out: then it must show within a minute that it is there")
+    func resumesUnproven() throws {
+        let (world, place, id) = lateConsole()
+        let left = world.now
+        try world.restart()
+        world.rules.resume(id, address(place.ours), left: left, isSameCable: false)
+        world.run(1)
+        #expect(world.rules.maySend && !world.rules.isProven)
+        world.run(62)
+        #expect(!world.rules.maySend)
+    }
+
+    @Test("Begun anew elsewhere, too late, or where nobody has allowed it: nothing goes out")
+    func resumesNot() throws {
+        for what in ["address", "late", "unknown", "refused", "elsewhere", "twice"] {
+            let (world, place, id) = lateConsole()
+            if what == "refused" { _ = world.rules.answer(sends: false) }
+            let left = world.now - (what == "late" ? 60 * FrameTime.second : 0)
+            try world.restart()
+            let ours = address(what == "address" ? "192.0.2.8" : place.ours)
+            if what == "twice" { world.run(1) }
+            world.rules.resume(what == "unknown" ? "x" : id, ours, left: left, isSameCable: true)
+            if what == "elsewhere" { world.plug(into: hall) }
+            world.run(5)
+            #expect(world.sent.isEmpty, "\(what)")
+            if what == "refused" { #expect(world.rules.here?.sends == false) }
+            // Somebody has taken it out of the list. Then it looks where it is, and does not wait for ever.
+            if what == "unknown" {
+                world.run(60)
+                #expect(world.isAsking)
+            }
+        }
+        // The hint only counts for the first cable.
+        let (world, place, id) = lateConsole()
+        let left = world.now
+        try world.restart()
+        world.rules.resume(id, address(place.ours), left: left, isSameCable: true)
+        world.run(1)
+        world.plug(into: nil)
+        world.run(5)
+        world.plug(into: place)
+        world.run(0.5)
+        #expect(world.rules.maySend && !world.rules.isProven)
     }
 }

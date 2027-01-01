@@ -16,6 +16,8 @@ protocol Room: Sendable {
     func stop()
 
     var place: NetworkWatch.Status { get }
+    /// For the next program, if this one is about to end, see `NetworkWatch.left`.
+    var left: LeftPlace? { get }
     /// Since when the cable is in without any address of ours, on the `HostClock`. `nil`: there is one.
     var withoutAddressSince: Int64? { get }
     var networks: [KnownNetwork] { get }
@@ -41,9 +43,9 @@ struct NetworkRoom: Room {
     /// Only for tests.
     init(watch: NetworkWatch) { self.watch = watch }
 
-    init(_ interface: String, _ networks: [KnownNetwork], _ pace: any PaceSource) {
+    init(_ interface: String, _ networks: [KnownNetwork], _ pace: any PaceSource, _ left: LeftPlace?) {
         // Until the engine has said something else, nobody wants to send.
-        watch = NetworkWatch(interface: interface, networks: networks, wantsToSend: false)
+        watch = NetworkWatch(interface: interface, networks: networks, wantsToSend: false, left: left)
         own = NetworkClockLeader(interface: interface, permit: watch.permit, pace: pace)
     }
 
@@ -58,6 +60,7 @@ struct NetworkRoom: Room {
     }
 
     var place: NetworkWatch.Status { watch.status }
+    var left: LeftPlace? { watch.left }
     var withoutAddressSince: Int64? { watch.withoutAddressSince }
     var networks: [KnownNetwork] { watch.networks }
     func wantToSend(_ yes: Bool) { if watch.wantsToSend != yes { watch.wantsToSend = yes } }
@@ -130,14 +133,21 @@ public final class SystemDesk: ClockDesk, NetworkDesk, EngineDesk {
     ///   - device: The one that was chosen the last time. `nil`: none.
     ///   - networks: What was stored the last time. Empty: nothing is allowed anywhere.
     ///   - asksFirst: `false` only if somebody has chosen that on this computer.
+    ///   - left: Where the program before this one was when it ended.
     ///   - store: Called on another thread whenever they have changed.
     public convenience init(
         device: String? = nil, networks: [KnownNetwork] = [], asksFirst: Bool = true,
-        store: @escaping @Sendable ([KnownNetwork]) throws -> Void
+        left: LeftPlace? = nil, store: @escaping @Sendable ([KnownNetwork]) throws -> Void
     ) {
         let device = AudioDeviceClock(uid: device)
+        // It only counts for the first room. Whoever comes back to the same interface later begins anew.
+        let once = Mutex(left)
         self.init(device, DeviceList { AudioDeviceClock.devices }, networks, store) { interface, networks in
-            NetworkRoom(interface, networks, device)
+            let left = once.withLock { left in
+                defer { left = nil }
+                return left
+            }
+            return NetworkRoom(interface, networks, device, left)
         }
         self.asksFirst = asksFirst
     }
@@ -157,6 +167,7 @@ public final class SystemDesk: ClockDesk, NetworkDesk, EngineDesk {
     // MARK: - For the window: the network. None of this ever waits.
 
     public var place: NetworkWatch.Status? { room?.place }
+    public var left: LeftPlace? { room?.left }
 
     public var networks: [KnownNetwork] {
         let (room, stored) = content.withLock { ($0.room, $0.networks) }

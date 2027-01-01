@@ -190,6 +190,25 @@ import TonewireTestSupport
         #expect(bench.light == .orange(.microphoneDenied) && !bench.card.isOpen)
     }
 
+    @Test("Without a microphone macOS has nothing to ask. But if that way is closed, it asks once")
+    func withoutMicrophone() {
+        let bench = Bench()
+        bench.card.change { ($0.permission, $0.answer, $0.way) = (.denied, .granted, .shared) }
+        bench.run(20)
+        #expect(bench.light == .green && bench.report.way == .shared && bench.card.isOpen)
+        #expect(bench.card.now.questions == 0 && bench.card.now.mistakes == 0)
+        // The card refuses it from now on, and what was open is worth nothing.
+        bench.card.change { ($0.way, $0.permission) = (.microphone(.lifeless), .undecided) }
+        bench.card.change { $0.breakAll() }
+        bench.run(10)
+        #expect(bench.light == .green && bench.report.way == .microphone(.lifeless))
+        #expect(bench.card.now.questions == 1 && bench.card.now.mistakes == 0)
+        // Nobody knows the way of a card that is not there.
+        bench.card.change { $0.isLoaded = false }
+        bench.run(2)
+        #expect(bench.report.way == nil)
+    }
+
     @Test("Set up just now: the driver gets its name and its channels before the card is opened")
     func configures() {
         let bench = Bench(.test(name: "Hall", channels: 8))

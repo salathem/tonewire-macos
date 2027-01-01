@@ -106,6 +106,8 @@ final class Worker {
     private var packets: (count: Int, time: Int64)?
     /// Our streams go out, but nobody can find them.
     private(set) var cannotAnnounce = false
+    /// From the moment a program plays something until it leaves, in nanoseconds.
+    var delay: Int64? { sending?.delay }
     /// How often sound was missing while it went from the card into the network.
     var dropouts: Int { sending?.toNetwork.status.dropouts ?? 0 }
 
@@ -179,7 +181,7 @@ final class Worker {
     /// microphone may be forbidden.
     private func opensNow(at now: Int64) -> Bool {
         guard state.driver != nil else { return false }
-        return sending != nil && !isRefused && state.permission == .granted && toNetwork.opensNow(at: now)
+        return sending != nil && !isRefused && state.mayTakeSound && toNetwork.opensNow(at: now)
             || listening?.isNeeded == true && fromNetwork.opensNow(at: now)
     }
 
@@ -187,6 +189,7 @@ final class Worker {
         var report = report
         report.hasCard = state.isInstalled
         (report.cardName, report.cardVersion) = (state.driver?.name, state.driver?.version)
+        report.way = state.driver.map { _ in state.way }
         report.isCardOutdated = state.driver?.version.map { $0 < parts.neededDriver } ?? false
         report.programs = state.programs
         return report
@@ -306,7 +309,7 @@ final class Worker {
 
     /// `nil`: what programs play comes to us.
     private func takeSound(_ sending: Sending, at now: Int64) -> Reason? {
-        switch state.permission {
+        switch state.mayTakeSound ? .granted : state.permission {
         case .granted: break
         case .denied:
             toNetwork.close(card)

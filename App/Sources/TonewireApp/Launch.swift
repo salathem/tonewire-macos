@@ -38,12 +38,15 @@ public enum Launch {
         let memory = UserMemory()
         let desk = SystemDesk(
             device: memory.clockDevice, networks: store.loadNetworks(clocks: memory.clockNetworks),
-            asksFirst: memory.asksFirst
+            asksFirst: memory.asksFirst, left: store.takeLeft()
         ) { try store.save($0) }
         let cue = SystemCue()
-        let engine = Engine(store: store, desk: desk, cue: cue, diary: diary)
+        let engine = Engine(
+            store: store, desk: desk, cue: cue, diary: diary, usesMicrophone: memory.usesMicrophone)
         let model = AppModel(engine, login: login, memory: memory, cue: cue, desk: desk, diary: diary)
-        run(AppDelegate(model, only: only, showsWindow: showsWindow))
+        let delegate = AppDelegate(model, only: only, showsWindow: showsWindow)
+        delegate.leaves = { store.leave(desk.left) }
+        run(delegate)
     }
 
     static func start(_ arguments: [String]) -> OnlyOne.Start {

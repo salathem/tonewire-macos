@@ -5,9 +5,12 @@
 # Checks the sound card "Tonewire" without installing it. It makes no sound, needs no password and opens no
 # audio device.
 #
-#   Driver/test.sh                                    everything, two to four minutes
+#   Driver/test.sh                                    everything, three to five minutes
 #   Driver/test.sh plain|memory|threads|package       only one part
+#   Driver/test.sh share                              only the memory for the app, in less than a minute
 #   Driver/test.sh measure                            how long a call takes, and how much memory it needs
+#   Driver/test.sh asks <team> <app> <program>        whether a program would get the sound if our app were
+#                                                     signed like this. It is only loaded, and never runs
 #
 #   plain     the bundle as it is installed. And from the inside: the clock over 30 days and with somebody who
 #             leads it, and all nonsense that could be in storage
@@ -20,6 +23,7 @@ setopt pipefail no_bg_nice
 B=${TONEWIRE_BUILD:-"$(dirname "$0")/../.build/driver"}
 B=${B:a}
 cd "$(dirname "$0")" || exit 1
+unset TONEWIRE_KEY_MS TONEWIRE_TRUSTS_ITSELF
 mkdir -p "$B/headers" || exit 1
 fail() { echo "FAILED: $1"; exit 1; }
 # Somebody may be working on this Mac, or playing. So all of this stands behind everything else.
@@ -57,8 +61,16 @@ program() {   # folder, sanitizer or nothing
     otool -L "$1/program" | grep -E 'CoreAudio|AudioToolbox|AVF' && fail "It links the real Core Audio"
     sandbox-exec -p "$CAGE" "$1/program" "$1/Tonewire.driver" || fail "Tests/program.c"
 }
+share() {   # folder, sanitizer or nothing, "short", "measure" or nothing
+    # A driver of its own, which trusts the program that loads it. So it does not lie where the others are.
+    mkdir -p "$1/share" || exit 1
+    TONEWIRE_SANITIZE=$2 TONEWIRE_KEY_MS=400 TONEWIRE_TRUSTS_ITSELF=1 ./build.sh "$1/share" \
+        || fail "Building the driver"
+    compile "$2" "$1/share" share Tests/share.c Share/share.c
+    TONEWIRE_KEY_MS=400 "$1/share/share" "$1/share/Tonewire.driver" $3 || fail "Tests/share.c"
+}
 inside() {   # folder, sanitizer or nothing, "short" or nothing
-    compile "$2" "$1" inside Tests/inside.c -Wno-unused-function
+    compile "$2" "$1" inside Tests/inside.c -framework Security -Wno-unused-function
     "$1/inside" $3 || fail "Tests/inside.c"
 }
 
@@ -68,17 +80,25 @@ plain() {
     inside "$B/plain" ""
     check "$B/plain" "" "" 1000000 empty
     program "$B/plain" ""
+    share "$B/plain" ""
+}
+only_share() {
+    mkdir -p "$B/plain" || exit 1
+    inside "$B/plain" "" short
+    share "$B/plain" "" short
 }
 memory() {
     echo "-- With a sanitizer for memory and undefined behavior"
     check "$B/memory" address,undefined 500 500000 good
     program "$B/memory" address,undefined
+    share "$B/memory" address,undefined short
     inside "$B/memory" address,undefined short
 }
 threads() {
     # With a short gap many more names fit in, and the card comes and goes in the middle of everything.
     echo "-- With a sanitizer for threads"
     check "$B/threads" thread 2 100000 broken
+    share "$B/threads" thread short
     inside "$B/threads" thread short
 }
 package() {
@@ -92,10 +112,17 @@ measure() {
     ./build.sh "$B/plain" || fail "Building the driver"
     compile "" "$B/plain" driver Tests/driver.c -I "$B/headers"
     "$B/plain/driver" "$B/plain/Tonewire.driver" measure || fail "Measuring"
+    share "$B/plain" "" measure
+}
+asks() {
+    mkdir -p "$B/plain" && compile "" "$B/plain" inside Tests/inside.c -framework Security -Wno-unused-function
+    "$B/plain/inside" asks "$@"
 }
 
 case "$1" in
     plain|memory|threads|package|measure) $1 ;;
+    asks) asks "${@:2}" ;;
+    share) only_share ;;
     "") plain && memory && threads && package && echo "ok: all parts" ;;
-    *) sed -n '5,18p' "$0"; exit 1 ;;
+    *) sed -n '5,21p' "$0"; exit 1 ;;
 esac

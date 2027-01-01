@@ -22,6 +22,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     private var signals: (any DispatchSourceSignal)?
     private var hasEnded = false
     private let mouse = Mouse()
+    /// Before the engine stops. Somebody may begin again right after it.
+    var leaves: () -> Void = {}
     #if DEMO
     /// Says what it would show, instead of showing anything.
     var says: ((String) -> Void)?
@@ -78,6 +80,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     private func sayGoodbye() {
         guard !hasEnded else { return }
         hasEnded = true
+        leaves()
         model.engine.stop()
         model.diary?.write("Tonewire ends")
         model.diary?.finish()

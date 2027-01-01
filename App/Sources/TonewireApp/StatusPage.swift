@@ -12,6 +12,9 @@ struct StatusPage: View {
     var body: some View {
         let channels = model.report.setup?.channels ?? 2
         VStack(alignment: .leading, spacing: Look.betweenFields) {
+            if let missing = model.report.missingAdapter {
+                AdapterLine(model: model, missing: missing, isWide: channels > 8)
+            }
             HStack(alignment: .top, spacing: Look.betweenFields) {
                 FieldView(model: model, content: model.sending)
                 FieldView(model: model, content: model.receiving)
@@ -32,6 +35,63 @@ struct StatusPage: View {
         .overlay { DetailsInside(model: model) }
         #endif
         .font(.system(size: 12))
+    }
+}
+
+/// The network adapter is not there, and what to take instead. It never takes another one by itself.
+private struct AdapterLine: View {
+    @Bindable var model: AppModel
+    let missing: MissingAdapter
+    let isWide: Bool
+
+    var body: some View {
+        Group {
+            // With 64 channels there is no room for a second line on a small screen.
+            if isWide {
+                HStack(spacing: 12) {
+                    sentence.lineLimit(1).truncationMode(.middle)
+                    Spacer(minLength: 0)
+                    choice.frame(width: 320)
+                }
+            } else {
+                VStack(alignment: .leading, spacing: 7) {
+                    sentence.fixedSize(horizontal: false, vertical: true)
+                    choice
+                }
+            }
+        }
+        .padding(.horizontal, Look.fieldMargin).padding(.vertical, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(Look.field), in: .rect(cornerRadius: Look.fieldCorner))
+    }
+
+    private var sentence: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Color(Look.orange))
+                .accessibilityHidden(true)
+            Text((missing.others.isEmpty ? Words.adapterGone : .adapterMissing).with(missing.title))
+        }
+    }
+
+    @ViewBuilder private var choice: some View {
+        if !missing.others.isEmpty {
+            HStack(spacing: 6) {
+                Picker(Words.interface.text, selection: $model.adapterChoice) {
+                    if model.adapterChoice == nil {
+                        Text(Words.interfaceChoose.text).tag(WiredInterface.ID?.none)
+                    }
+                    ForEach(missing.others) { one in
+                        Text((one.isConnected ? Words.interfaceConnected : .interfaceNotConnected)
+                            .with(one.title))
+                            .tag(WiredInterface.ID?.some(one.id))
+                    }
+                }
+                .labelsHidden().buttonSizing(.flexible).controlSize(.small)
+                .frame(maxWidth: 260)
+                Button(Words.adapterTake.text) { model.takeAdapter() }.controlSize(.small).fixedSize()
+                    .disabled(model.adapterChoice == nil)
+            }
+        }
     }
 }
 

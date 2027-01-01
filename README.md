@@ -39,7 +39,7 @@ You need macOS 26 or later, on a Mac with an Apple chip or an Intel processor, a
 2. Close programs that are recording or playing: the audio system of the Mac starts again once. If a program stays silent afterwards, quit it and open it again.
 3. Open the file. It is signed, and Apple has checked it. It asks for your password because the sound card is there for the whole Mac.
 4. Open Tonewire in the Applications folder, choose the number of channels and the network port with the cable.
-5. macOS asks for the microphone and the local network. Allow both. Tonewire only takes the sound of its own card, but macOS calls that a microphone, and shows its dot for it.
+5. macOS asks for the local network. Allow it. It does not ask for the microphone, and shows no orange dot for Tonewire.
 6. On the right, choose **Add a stream …**. Announced streams appear by themselves, sometimes only after a minute.
 7. Choose **Tonewire** as the output or input in your programs.
 
@@ -54,6 +54,8 @@ You need macOS 26 or later, on a Mac with an Apple chip or an Intel processor, a
 **Latency.** You choose it in milliseconds: 3 to 100 for sending, 3 to 500 for receiving, also for every stream alone. Both add up. If the window counts *late* packets, take more. Against *lost* packets, a higher latency does not help: check the cable and the switch. At 3 ms a Mac has almost nothing in reserve.
 
 **Sending in somebody else's network.** Ask first. Tonewire listens before it sends, never uses an address that is taken, and never sends over Wi-Fi. But your streams still use the bandwidth of others.
+
+**No microphone.** The sound card hands what programs play directly to the app, and to nobody else: it checks that the app is the one that was signed by the same people. If that does not work, Tonewire takes the sound at an input of its own card instead. macOS calls that a microphone, asks for it, and shows its orange dot. **About Tonewire** says which way it is, and the log says why. A Tonewire that you have built yourself always needs the microphone.
 
 **Clocks.** The card and all streams follow the clock of the network if there is one, otherwise a sound card that you choose, otherwise the Mac. If nobody else gives a clock, Tonewire can do it. That is off until you turn it on, and it counts only for the network where you did.
 
@@ -81,6 +83,7 @@ swift test              # everything else
 |---|---|
 | `App` | The app: one small window with a meter for every channel in both directions, and an icon in the menu bar |
 | `Driver` | The sound card, an AudioServerPlugIn in C, 1 to 64 channels at 48 kHz |
+| `Driver/Share` | The memory that the sound card shares with the app, for both of them |
 | `Sources/TonewireEngine` | Brings the sound of the card into the network and the streams of others to the card, and tries again for ever if something is missing |
 | `Sources/TonewireCore`, `TonewireNet`, `TonewireAudio` | The library below. It works without the app and the driver |
 

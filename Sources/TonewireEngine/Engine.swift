@@ -43,6 +43,8 @@ public final class Engine: Sendable {
         var reopens: Set<Healer.Part> = []
         var restarts = false
         var sight = Chronicle.Sight()
+        /// `nil`: it is there, or nobody has looked yet.
+        var missingAdapter: MissingAdapter?
     }
 
     /// Only the queue of the healer uses it.
@@ -50,6 +52,7 @@ public final class Engine: Sendable {
         // Data races: everything in here runs on one queue, one after the other.
         nonisolated(unsafe) var healer: Healer
         nonisolated(unsafe) var chronicle = Chronicle()
+        nonisolated(unsafe) var adapters = AdapterSearch()
         nonisolated(unsafe) var timer: (any DispatchSourceTimer)?
         let queue = DispatchQueue(label: "org.tonewire.healer", qos: .userInitiated)
 
@@ -66,7 +69,9 @@ public final class Engine: Sendable {
     private let store: SetupStore
     private let parts: Worker.Parts
     private let shared: Mutex<Shared>
-    /// Whoever changes the incoming streams holds it, from reading them until they are stored.
+    /// `nil`: nobody looks for the adapter, for example in a demo.
+    private let adapters: AdapterSearch.Place?
+    /// Whoever changes the setup or the incoming streams holds it, from reading them until they are stored.
     private let changing = Mutex(())
     private let hasNews = Atomic(false)
     private let isStopping = Atomic(false)
@@ -83,19 +88,25 @@ public final class Engine: Sendable {
     /// The real one. It opens no card and sends nothing until `start` is called, and until somebody has set
     /// it up. The window needs the desk and the cue too, so both come from outside.
     public convenience init(
-        store: SetupStore = .usual, desk: SystemDesk, cue: SystemCue, diary: Diary? = nil
+        store: SetupStore = .usual, desk: SystemDesk, cue: SystemCue, diary: Diary? = nil,
+        usesMicrophone: Bool = false
     ) {
         self.init(
             store,
             Worker.Parts(
-                card: TonewireCard(), openOutlet: { NetworkOutlet(interface: $0, desk) },
+                card: TonewireCard(usesMicrophone: usesMicrophone),
+                openOutlet: { NetworkOutlet(interface: $0, desk) },
                 openInlet: { NetworkInlet(interface: $0, into: $1, through: cue.tap($1)) },
                 openSearch: { NetworkSearch(interface: $0) }, desk: desk,
-                tap: { cue.tap($0, slot: $1) }), diary: diary)
+                tap: { cue.tap($0, slot: $1) }), diary: diary, adapters: AdapterSearch.Place())
     }
 
-    init(_ store: SetupStore, _ parts: Worker.Parts, heals: Bool = true, diary: Diary? = nil) {
+    init(
+        _ store: SetupStore, _ parts: Worker.Parts, heals: Bool = true, diary: Diary? = nil,
+        adapters: AdapterSearch.Place? = nil
+    ) {
         self.store = store
+        self.adapters = adapters
         self.parts = parts
         care = heals ? Care(Healer()) : nil
         self.diary = diary
@@ -157,6 +168,10 @@ public final class Engine: Sendable {
             if let began = content.began, HostClock.now - began > Self.hangsAfter {
                 report.light = .orange(.audioSystemHangs)
             }
+            // If it has just come back, everything works before anybody has looked again.
+            if let missing = content.missingAdapter, !report.light.isWorking {
+                (report.missingAdapter, report.light) = (missing, .orange(.network(.noInterface)))
+            }
             report.light = Self.light(report.light, content.healing)
             return report
         }
@@ -195,13 +210,61 @@ public final class Engine: Sendable {
     /// moment. If it is the same as before, nothing happens at all.
     public func change(to setup: Setup) throws(SetupStore.Failure) {
         guard setup.problem == nil else { throw SetupStore.Failure() }
-        try store.save(setup)
-        let isNew = shared.withLock { content in
-            content.wish.setup = setup
-            content.wish.mayRename = content.report.cardName != setup.name
-            return content.wish.mayRename
+        let isStored = changing.withLock { _ in
+            do { try store.save(setup) } catch { return false }
+            store.hasNewName = shared.withLock { content in
+                let old = content.wish.setup
+                // Nobody has looked for this one yet.
+                if old?.interface != setup.interface || old?.interfaceHardware != setup.interfaceHardware {
+                    content.missingAdapter = nil
+                }
+                content.wish.setup = setup
+                content.wish.mayRename = content.report.cardName != setup.name
+                return content.wish.mayRename
+            }
+            return true
         }
-        store.hasNewName = isNew
+        guard isStored else { throw SetupStore.Failure() }
+        alarm.signal()
+    }
+
+    /// Somebody wants to use another network adapter from now on, and everything else as before. Whether sound
+    /// may go out in the network there, is asked as everywhere.
+    public func change(to adapter: WiredInterface) throws(SetupStore.Failure) {
+        guard var new = setup else { return }
+        (new.interface, new.interfaceTitle) = (adapter.id, adapter.title)
+        new.interfaceHardware = adapter.hardware
+        try change(to: new)
+    }
+
+    /// On the queue of the healer. Nothing here needs a network, so it also works if everything else hangs.
+    private func lookForAdapter(_ care: Care, at now: Int64) {
+        guard let adapters, let setup else { return }
+        let number = adapters.number(setup.interface)
+        guard care.adapters.isDue(setup, number: number, at: now) else { return }
+        let finding = AdapterSearch.find(setup, in: adapters.all())
+        var (new, missing) = (setup, nil as MissingAdapter?)
+        switch finding {
+        case .fine: break
+        case .learned(let hardware): new.interfaceHardware = hardware
+        case .moved(let to):
+            (new.interface, new.interfaceTitle) = (to.id, to.title)
+            diary?.write("The network adapter has another name now: \(to.id), and not \(setup.interface)")
+        case .missing(let it): missing = it
+        }
+        let isMoved = new.interface != setup.interface
+        care.adapters.looked(
+            new, number: isMoved ? adapters.number(new.interface) : number, at: now, isFine: missing == nil)
+        changing.withLock { _ in
+            let isCurrent = shared.withLock { content in
+                // Somebody has changed it in the meantime.
+                guard content.wish.setup == setup else { return false }
+                (content.wish.setup, content.missingAdapter) = (new, missing)
+                return true
+            }
+            // If nobody can store it, it is found again after the next start.
+            if isCurrent, new != setup { try? store.save(new) }
+        }
         alarm.signal()
     }
 
@@ -292,11 +355,15 @@ public final class Engine: Sendable {
         parts.desk.watch { [weak self] in self?.alarm.signal() }
         var (light, isCardLed) = (nil as Light?, false)
         while !isStopping.load(ordering: .relaxed) {
-            let (wish, reopens, restarts) = shared.withLock { content in
+            var (wish, reopens, restarts, isReplaced) = shared.withLock { content in
                 defer { (content.reopens, content.restarts) = ([], false) }
                 content.began = HostClock.now
-                return (content.wish, content.reopens, content.restarts)
+                let isReplaced = content.missingAdapter?.isReplaced == true
+                return (content.wish, content.reopens, content.restarts, isReplaced)
             }
+            let setup = wish.setup
+            // Another adapter has the name of the chosen one. So for everybody it is as if there were none.
+            if isReplaced { wish.setup?.interface = "" }
             if restarts {
                 worker.stop()
                 usleep(Self.goodbye)
@@ -305,7 +372,8 @@ public final class Engine: Sendable {
                 for part in reopens { worker.reopen(part) }
             }
             let hasNews = hasNews.exchange(false, ordering: .relaxed)
-            let report = worker.step(at: HostClock.now, asleep: Self.asleep, wish, hasNews: hasNews)
+            var report = worker.step(at: HostClock.now, asleep: Self.asleep, wish, hasNews: hasNews)
+            if isReplaced { report.setup = setup }
             shared.withLock { content in
                 content.began = nil
                 content.report = report
@@ -355,6 +423,7 @@ public final class Engine: Sendable {
             sight.light = .orange(.audioSystemHangs)
         }
         for line in care.chronicle.note(sight, at: now) { diary?.write(line) }
+        lookForAdapter(care, at: now)
         let step = care.healer.step(situation, at: now)
         let state = care.healer.state
         let before = shared.withLock { content in
@@ -381,7 +450,13 @@ public final class Engine: Sendable {
         }
     }
 
+    /// How the sound of programs comes to us, and why, in the words of the `Diary`. Always in English.
+    public static func reason(_ way: SoundWay) -> String { Chronicle.word(way) }
+
     #if DEMO
+    /// As if the adapter were gone. `nil`: it is there again.
+    public func pretendMissing(_ adapter: MissingAdapter?) { shared.withLock { $0.missingAdapter = adapter } }
+
     /// As if something had not worked for a while.
     public func pretendTrouble(isOver: Bool) {
         shared.withLock { $0.healing = isOver ? .gaveUp : .reconnecting }
@@ -400,6 +475,7 @@ public final class Engine: Sendable {
         (sight.place, sight.light, sight.isSending) = (report.place, report.light, report.isSending)
         (sight.hasCard, sight.dropouts) = (report.cardName != nil, worker.dropouts)
         sight.cannotAnnounce = worker.cannotAnnounce
+        if report.isSending { (sight.way, sight.delay) = (report.way, worker.delay) }
         for one in report.incoming {
             let address = "\(IPv4.text(one.stream.group)):\(one.stream.port)"
             sight.incoming[one.stream.slot] = (address, one.state)

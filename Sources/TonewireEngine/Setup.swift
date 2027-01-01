@@ -75,6 +75,9 @@ public struct Setup: Equatable, Sendable {
     public var interface: String
     /// The name that a person knows. As long as the interface is gone, nobody else can tell it.
     public var interfaceTitle: String
+    /// Which adapter that is, whatever the system calls it, see `WiredInterface.hardware`. `nil`: nobody has
+    /// looked yet.
+    public var interfaceHardware: String?
     /// Where the first stream goes. The next one goes to the next address, and so on.
     public var firstGroup: UInt32
     public var port: UInt16
@@ -89,7 +92,7 @@ public struct Setup: Equatable, Sendable {
 
     public init(
         id: UInt64, name: String, channels: Int, interface: String, interfaceTitle: String = "",
-        firstGroup: UInt32,
+        interfaceHardware: String? = nil, firstGroup: UInt32,
         port: UInt16 = usualPort, sends: Bool = true,
         sendDelay: Int = SoundDelay.usual, receiveDelay: Int = SoundDelay.usual
     ) {
@@ -98,6 +101,7 @@ public struct Setup: Equatable, Sendable {
         self.channels = channels
         self.interface = interface
         self.interfaceTitle = interfaceTitle
+        self.interfaceHardware = interfaceHardware
         self.firstGroup = firstGroup
         self.port = port
         self.sends = sends
@@ -108,7 +112,8 @@ public struct Setup: Equatable, Sendable {
     /// The streams and the card stay as they are. Whatever is different does not interrupt them.
     func isSameWork(as other: Setup) -> Bool {
         var copy = other
-        (copy.sendDelay, copy.receiveDelay, copy.interfaceTitle) = (sendDelay, receiveDelay, interfaceTitle)
+        (copy.sendDelay, copy.receiveDelay) = (sendDelay, receiveDelay)
+        (copy.interfaceTitle, copy.interfaceHardware) = (interfaceTitle, interfaceHardware)
         return copy == self
     }
 
@@ -185,8 +190,8 @@ public struct Setup: Equatable, Sendable {
 /// The file is written so that a person can read it. Whatever is wrong in it makes all of it invalid.
 extension Setup: Codable {
     private enum Key: String, CodingKey {
-        case format, id, name, channels, interface, interfaceTitle, address, port, sends, sendDelay,
-            receiveDelay
+        case format, id, name, channels, interface, interfaceTitle, interfaceHardware, address, port, sends,
+            sendDelay, receiveDelay
     }
 
     /// Version 0.1 reads this too, and takes no notice of what it does not know. It always sends.
@@ -207,6 +212,7 @@ extension Setup: Codable {
             channels: try values.decode(Int.self, forKey: .channels),
             interface: try values.decode(String.self, forKey: .interface),
             interfaceTitle: try values.decodeIfPresent(String.self, forKey: .interfaceTitle) ?? "",
+            interfaceHardware: try values.decodeIfPresent(String.self, forKey: .interfaceHardware),
             firstGroup: group,
             port: try values.decode(UInt16.self, forKey: .port),
             sends: try values.decodeIfPresent(Bool.self, forKey: .sends) ?? true,
@@ -223,6 +229,7 @@ extension Setup: Codable {
         try values.encode(channels, forKey: .channels)
         try values.encode(interface, forKey: .interface)
         try values.encode(interfaceTitle, forKey: .interfaceTitle)
+        try values.encodeIfPresent(interfaceHardware, forKey: .interfaceHardware)
         try values.encode(IPv4.text(firstGroup), forKey: .address)
         try values.encode(port, forKey: .port)
         // Whoever changes nothing should find the same file as before.

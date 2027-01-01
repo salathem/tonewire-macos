@@ -127,7 +127,8 @@ struct SetupPage: View {
             }
 
             if isFirst {
-                HintText(text: (model.draft.onlyListens ? Words.setupNetwork : .setupMicrophone).text)
+                let asksForBoth = model.facts.needsMicrophone && !model.draft.onlyListens
+                HintText(text: (asksForBoth ? Words.setupMicrophone : .setupNetwork).text)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)

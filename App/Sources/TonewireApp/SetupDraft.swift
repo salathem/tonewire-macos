@@ -43,7 +43,7 @@ struct SetupDraft: Equatable {
         before = setup.map {
             WiredInterface(
                 id: $0.interface, title: $0.interfaceTitle.isEmpty ? $0.interface : $0.interfaceTitle,
-                isConnected: false)
+                isConnected: false, hardware: $0.interfaceHardware)
         }
         interfaces = [before].compactMap(\.self)
     }
@@ -66,7 +66,8 @@ struct SetupDraft: Equatable {
         let chosen = interfaces.first { $0.id == interface }
         return Setup(
             id: id, name: cleanName, channels: channels,
-            interface: interface ?? "", interfaceTitle: chosen?.title ?? "", firstGroup: group, port: port,
+            interface: interface ?? "", interfaceTitle: chosen?.title ?? "",
+            interfaceHardware: chosen?.hardware, firstGroup: group, port: port,
             sends: sends, sendDelay: sendDelay, receiveDelay: receiveDelay)
     }
 

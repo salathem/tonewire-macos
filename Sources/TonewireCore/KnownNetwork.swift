@@ -32,6 +32,15 @@ public struct KnownNetwork: Codable, Equatable, Identifiable, Sendable {
         self.givesClock = givesClock
     }
 
+    /// Whether a computer with this address could be in it. If nobody knows its range, that is possible too.
+    func mayContain(_ address: UInt32) -> Bool {
+        let parts = range.split(separator: "/")
+        guard parts.count == 2, let first = IPv4.number(String(parts[0])), let bits = Int(parts[1]),
+              (1...32).contains(bits)
+        else { return true }
+        return (address ^ first) >> UInt32(32 - bits) == 0
+    }
+
     /// Version 0.3.0 only remembered where it may lead the clock, and only networks with a router.
     public static func from030(_ ids: Set<String>) -> [KnownNetwork] {
         ids.sorted().map { KnownNetwork(id: $0, hasRouter: true, range: "", lastSeen: 0, givesClock: true) }

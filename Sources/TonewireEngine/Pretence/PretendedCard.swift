@@ -15,6 +15,7 @@ public final class PretendedCard: SoundCard {
         /// The audio system shows it.
         var isLoaded = true
         var permission = CardState.Permission.granted
+        var way = SoundWay.microphone(.olderCard)
         /// What the user will answer. `nil`: nothing yet.
         var answer: CardState.Permission? = .granted
         var driver = CardState.Driver(name: "Tonewire", channels: 2, version: 1)
@@ -95,7 +96,7 @@ public final class PretendedCard: SoundCard {
         return change { content in
             CardState(
                 isInstalled: content.isInstalled, driver: content.isLoaded ? content.driver : nil,
-                permission: content.permission,
+                permission: content.permission, way: content.way,
                 intact: content.seemsBroken
                     ? [] : Set(CardSide.allCases.filter { side in
                         content.isLoaded && !content.broken.contains(side)
@@ -128,7 +129,7 @@ public final class PretendedCard: SoundCard {
         try open(.toNetwork, channels, frames, toNetwork.channels) { content in
             content.openings += 1
             // Without permission macOS would ask the user now, and nothing would go on until he answers.
-            if content.permission != .granted { content.mistakes += 1 }
+            if content.permission != .granted, content.way != .shared { content.mistakes += 1 }
         } then: { $0.toNetwork = toNetwork }
     }
 

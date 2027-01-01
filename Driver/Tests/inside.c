@@ -5,7 +5,9 @@
 // behind, and all the nonsense that could be in storage. The finished bundle only reads that once, at its
 // start.
 //
-//   inside [short]      "short" leaves out the 30 days, so that it is quick with a sanitizer too
+//   inside [short]                      "short" leaves out the 30 days, so that it is quick with a sanitizer
+//   inside asks <team> <app> <program>  whether this program would get the sound, as the driver sees it. It is
+//                                       only loaded for that, and never runs
 #include <MacTypes.h>
 #include <stdatomic.h>
 
@@ -26,9 +28,20 @@ static UInt64 artificialTicks(void) {
     return time;
 }
 #define TICKS_NOW artificialTicks
+/// Whom the driver trusts.
+static const char *gTeam = "", *gApp = "org.tonewire.mac";
+static _Atomic int gTrusted = -2;   // nobody
+#define APP_TEAM gTeam
+#define APP_ID gApp
+#define TRUSTS(process) ((process) == atomic_load(&gTrusted))
 #include "../TonewireDriver.c"
+#include "../Share/share.c"
+#undef INTEL   // Security.framework has something else with this name
 #include <pthread.h>
+#include <signal.h>
+#include <spawn.h>
 #include <stdio.h>
+#include <sys/wait.h>
 
 static bool expect(bool good, const char *what) {
     if (!good) printf("FAILED in inside.c: %s\n", what);
@@ -66,7 +79,7 @@ static bool ring(void) {
         put(slots, frames[f], 1, w, in);
         for (int other = 0; other < 2; other++) {
             for (UInt32 c = 0; c <= CHANNELS; c++) out[c] = 9;
-            get(slots, frames[f] + (other ? RING : 0), 1, r, out);
+            twGet(slots, frames[f] + (other ? RING : 0), 1, r, out);
             for (UInt32 c = 0; c <= CHANNELS; c++) wrong += out[c] != (!other && c < r && c < w ? in[c] : 9);
         }
     }
@@ -78,13 +91,13 @@ static bool ring(void) {
     for (UInt32 c = 0; c < CHANNELS; c++) out[c] = 9, atomic_store(&slot->sound[c], 5);
     put(slots, 1000, 1, CHANNELS, in);
     empty(slots);
-    get(slots, 1000, 1, CHANNELS, out);
+    twGet(slots, 1000, 1, CHANNELS, out);
     for (UInt32 c = 0; c < CHANNELS; c++) wrong += out[c] != 9 || atomic_load(&slot->sound[c]) != 5;
     wrong += atomic_load(&slot->mark) != BUSY;
     // An empty or a busy slot never looks like a frame with sound, not even like the very first one.
     for (int busy = 0; busy < 2; busy++) {
         atomic_store(&slots[0].mark, busy ? BUSY : EMPTY);
-        get(slots, 0, 1, CHANNELS, out);
+        twGet(slots, 0, 1, CHANNELS, out);
         for (UInt32 c = 0; c < CHANNELS; c++) wrong += out[c] != 9;
     }
     if (!expect(wrong == 0, "two write into the same slot at once")) return false;
@@ -249,6 +262,9 @@ static bool clocks(void) {
 static const mach_timebase_info_data_t APPLE = {125, 3}, INTEL = {1, 1};
 enum { BEGINNING = 12345 };
 
+/// What the app would see.
+static TWShare gMemory, gOther;
+
 /// Like after a start of the Mac.
 static void newClock(mach_timebase_info_data_t timebase) {
     gTimebase = timebase;
@@ -256,6 +272,8 @@ static void newClock(mach_timebase_info_data_t timebase) {
     gBeginning = BEGINNING;
     atomic_store(&gTime, BEGINNING), atomic_store(&gClock, 0);
     gExact.count = 0, gLedUntil = 0, gLedAt = 0;
+    prepareShare(&gMemory.head);
+    shareClock(&gMemory);
 }
 /// So many ticks after the beginning.
 static Moment pointAt(UInt64 ticks) { atomic_store(&gTime, BEGINNING + ticks); return pointNow(); }
@@ -341,6 +359,48 @@ static bool withLeader(void) {
     return true;
 }
 
+/// The app calculates the clock on its own, from what the driver has written into the memory. Both must
+/// always say the same to the tick, whoever leads, and however long ago the last plan was. And the next point
+/// that the app knows already is the one that really comes.
+static bool sharedClock(void) {
+    int wrong = 0;
+    UInt64 points = 0, turns = 0;
+    for (int m = 0; m < 4; m++) {
+        newClock(m % 2 ? INTEL : APPLE);
+        gShared.memory = &gMemory;
+        const UInt64 period = (UInt64)(gPeriod >> 64);
+        UInt64 time = 0;
+        TWPoint last, next = {-1, 0};
+        for (int n = 0; n < 200000; n++, points++) {
+            // Usually a few milliseconds, sometimes hours.
+            const UInt64 step = randomNumber() % (randomNumber() % 1000 == 0 ? 50000 * period : period / 3);
+            time += step;
+            const Moment point = pointAt(time);
+            // In the first two rounds nobody leads at all.
+            if (m > 1 && randomNumber() % 20 == 0) lead((Float64)(randomNumber() % 1001) - 500);
+            const TWPoint before = next;
+            if (!twClock(&gMemory, BEGINNING + time, &last, &next)) { wrong++; continue; }
+            wrong += last.frame != (SInt64)(point.number * PERIOD) || last.time != BEGINNING + point.ticks;
+            wrong += next.frame != last.frame + PERIOD || next.time <= BEGINNING + time;
+            if (last.frame == before.frame) wrong += last.time != before.time;
+        }
+        turns += atomic_load(&gMemory.head.turn);
+        // Before the beginning there is the first point.
+        newClock(APPLE);
+        wrong += !twClock(&gMemory, 0, &last, &next) || last.frame != 0 || last.time != BEGINNING;
+        // While the driver writes, nobody gets anything.
+        atomic_fetch_add(&gMemory.head.turn, 1);
+        wrong += twClock(&gMemory, BEGINNING, &last, &next);
+        atomic_fetch_add(&gMemory.head.turn, 1);
+        gShared.memory = NULL;
+    }
+    if (!expect(wrong == 0, "the app has another clock than the card")) return false;
+    if (!expect(turns > 10000, "hardly anybody has led, so this says nothing")) return false;
+    printf("ok: the app knows the clock of the card to the tick: %llu times, with %llu plans\n", points,
+           turns / 2);
+    return true;
+}
+
 /// Nobody has asked for the time for a whole day, because no program plays. The wish begins now, and not back
 /// then.
 static bool afterSilence(void) {
@@ -415,6 +475,7 @@ enum { SEEN = 1 << 16 };
 static _Atomic UInt64 gSeen[SEEN];
 static _Atomic bool gIsOver;
 static _Atomic int gWrong;
+static _Atomic UInt64 gRead;
 /// Many ask at once, and somebody leads meanwhile. Every point has one single time, whoever hears it, and
 /// nobody ever gets an earlier one than before.
 static void *asker(void *which) {
@@ -432,6 +493,23 @@ static void *asker(void *which) {
     }
     return NULL;
 }
+/// The app, which does not say which points it has seen. So only whole points count here.
+static void *reader(void *nothing) {
+    (void)nothing;
+    const Float64 period = (Float64)gPeriod / 0x1p64;
+    TWPoint last, next;
+    SInt64 before = 0;
+    while (!atomic_load(&gIsOver)) {
+        const UInt64 now = atomic_load(&gTime);
+        if (!twClock(&gMemory, now, &last, &next)) continue;
+        const Float64 way = (Float64)(next.time - last.time);
+        if (last.frame < before || next.frame != last.frame + PERIOD) atomic_fetch_add(&gWrong, 1);
+        if (fabs(way - period) > period * 501e-6 + 2) atomic_fetch_add(&gWrong, 1);
+        before = last.frame;
+        atomic_fetch_add(&gRead, 1);
+    }
+    return NULL;
+}
 static void *leader(void *nothing) {
     (void)nothing;
     gHurry = (UInt64)(gPeriod >> 64) / 3;
@@ -444,16 +522,19 @@ static void *leader(void *nothing) {
     return NULL;
 }
 static bool everybodyAtOnce(void) {
-    enum { THREADS = 5 };
+    enum { THREADS = 6 };
     UInt64 plans = 0;
     for (int round = 0; round < 20; round++) {
         newClock(APPLE);
+        gShared.memory = &gMemory;
         atomic_store(&gIsOver, false);
         for (int i = 0; i < SEEN; i++) atomic_store(&gSeen[i], 0);
         pthread_t threads[THREADS];
         pthread_create(&threads[0], NULL, leader, NULL);
-        for (uintptr_t i = 1; i < THREADS; i++) pthread_create(&threads[i], NULL, asker, (void *)i);
+        pthread_create(&threads[1], NULL, reader, NULL);
+        for (uintptr_t i = 2; i < THREADS; i++) pthread_create(&threads[i], NULL, asker, (void *)i);
         for (int i = 0; i < THREADS; i++) pthread_join(threads[i], NULL);
+        gShared.memory = NULL;
         plans += atomic_load(&gClock) >> PLAN_SHIFT;
         // Whatever was heard is one line: each point after the one before, by one period and at most LIMIT.
         const Float64 period = (Float64)gPeriod / 0x1p64;
@@ -467,16 +548,148 @@ static bool everybodyAtOnce(void) {
     }
     if (!expect(atomic_load(&gWrong) == 0, "a point has two times, or the clock goes back")) return false;
     if (!expect(plans > 1000, "the leader hardly ever got its turn, so this says nothing")) return false;
-    printf("ok: four ask while a fifth leads: %llu plans in %d points, and each point has one time only\n",
-           plans, 20 * SEEN);
+    if (!expect(atomic_load(&gRead) > 1000, "the app hardly ever got its turn")) return false;
+    printf("ok: four ask while a fifth leads: %llu plans in %d points, and each point has one time only. The "
+           "app has read along %llu times\n", plans, 20 * SEEN, atomic_load(&gRead));
     return true;
+}
+
+// MARK: - Who gets the sound
+
+static CFDictionaryRef newWish(CFStringRef key, CFTypeRef value) {
+    return CFDictionaryCreate(NULL, (const void **)&key, &value, 1, &kCFTypeDictionaryKeyCallBacks,
+                              &kCFTypeDictionaryValueCallBacks);
+}
+/// What `tshr` says under this key. Empty: nothing.
+static char *saysTo(pid_t process, CFStringRef key) {
+    static _Thread_local char text[64];
+    const CFDictionaryRef all = copyShare(process, false);
+    const CFStringRef value = CFDictionaryGetValue(all, key);
+    if (!value || !CFStringGetCString(value, text, sizeof text, kCFStringEncodingASCII)) text[0] = 0;
+    release(all);
+    return text;
+}
+/// Whether there is a memory, and whether somebody still looks after it.
+static const TWShare *memoryNow(bool *isWatched) {
+    os_unfair_lock_lock(&gLock);
+    const TWShare *memory = gShared.memory;
+    if (isWatched) *isWatched = gShared.isWatched;
+    os_unfair_lock_unlock(&gLock);
+    return memory;
+}
+static OSStatus bring(pid_t process, const char *key) {
+    const CFStringRef text = CFStringCreateWithCString(NULL, key, kCFStringEncodingASCII);
+    const CFDictionaryRef wish = newWish(CFSTR("key"), text);
+    const OSStatus status = handOver(process, wish);
+    release(wish), release(text);
+    return status;
+}
+
+/// Two programs that the driver knows nothing about, one that it trusts, and then no longer.
+static bool onlyOurs(void) {
+    mach_timebase_info_data_t real;
+    mach_timebase_info(&real);
+    newClock(real);
+    // An app from before or after this one may have another idea of what lies where.
+    int others = !twFits(&gMemory, sizeof gMemory) + twFits(&gMemory, sizeof gMemory - 1) + twFits(NULL, 0);
+    for (int i = 0; i < 6; i++) {
+        TWHead head = gMemory.head;
+        uint32_t *const numbers[] = {&head.layout, &head.size, &head.numer, &head.denom};
+        if (i < 4) *numbers[i] += 1;
+        if (i == 4) head.magic++;
+        if (i == 5) head.period = 0;
+        memcpy(&gOther, &head, sizeof head);
+        others += twFits(&gOther, sizeof gOther);
+    }
+    if (!expect(others == 0, "the app takes a memory that it does not know")) return false;
+    enum { OURS = 1000000, OTHER = 1000001 };
+    int wrong = 0;
+    // This program is signed by nobody, and the first one of the Mac by Apple. There is no process 999999.
+    gTeam = "ABCDE12345";
+    const pid_t strangers[] = {getpid(), 1, 0, -1, 999999, OTHER};
+    for (int i = 0; i < 6; i++) {
+        const pid_t other = strangers[i];
+        wrong += !refusal(other) || !saysTo(other, CFSTR("no"))[0] || saysTo(other, CFSTR("key"))[0]
+            || saysTo(other, CFSTR("name"))[0] || bring(other, "") == noErr;
+    }
+    // Without a signature of its own, the driver trusts nobody.
+    gTeam = "";
+    wrong += !refusal(getpid()) || !refusal(1);
+    if (!expect(wrong == 0, "a stranger gets the sound")) return false;
+
+    atomic_store(&gTrusted, OURS);
+    char key[64], name[64];
+    strlcpy(key, saysTo(OURS, CFSTR("key")), sizeof key);
+    wrong += strlen(key) != SECRET - 1;
+    // The right key in the wrong hands, and after that it is worth nothing.
+    wrong += bring(OTHER, key) == noErr || bring(OURS, "abcdefghijklmnopqrstuvwxyz") == noErr;
+    wrong += bring(OURS, key) == noErr;
+    // One of our app that has just ended, and another one has its number now.
+    strlcpy(key, saysTo(OURS, CFSTR("key")), sizeof key);
+    atomic_store(&gTrusted, OTHER);
+    wrong += bring(OTHER, key) == noErr;
+    atomic_store(&gTrusted, OURS);
+    strlcpy(key, saysTo(OURS, CFSTR("key")), sizeof key);
+    gKey.until = mach_absolute_time();
+    wrong += bring(OURS, key) == noErr || memoryNow(NULL);
+    if (!expect(wrong == 0, "a key counts although it is the wrong one, or too old")) return false;
+
+    strlcpy(key, saysTo(OURS, CFSTR("key")), sizeof key);
+    wrong += bring(OURS, key) != noErr || !memoryNow(NULL);
+    atomic_store(&gTrusted, OTHER);
+    wrong += saysTo(OTHER, CFSTR("name"))[0] != 0;
+    atomic_store(&gTrusted, OURS);
+    CFRelease(copyShare(OURS, true));   // How large it is, asks the host first
+    strlcpy(name, saysTo(OURS, CFSTR("name")), sizeof name);
+    wrong += strncmp(name, "/tw.", 4) != 0 || strlen(name) != 4 + SECRET - 1;
+    wrong += saysTo(OURS, CFSTR("name"))[0] != 0;
+    if (!expect(wrong == 0, "the name goes to somebody else, or twice")) return false;
+
+    // The app ends. Half a second later the memory is gone, and nothing is left behind.
+    const TWShare *memory = memoryNow(NULL);
+    const int file = shm_open(name, O_RDONLY);
+    void *ours = mmap(NULL, sizeof(TWShare), PROT_READ, MAP_SHARED, file, 0);
+    wrong += file < 0 || ours == MAP_FAILED || !twFits(ours, sizeof(TWShare));
+    wrong += shm_open(name, O_RDWR) >= 0 || mmap(NULL, 4096, PROT_WRITE, MAP_SHARED, file, 0) != MAP_FAILED;
+    close(file);
+    if (!expect(wrong == 0, "it cannot be read, or somebody else can write")) return false;
+    usleep(700000);
+    wrong += !twIsAlive(ours, 2 * mach_absolute_time() - ticksIn(500)) || memoryNow(NULL) != memory;
+    atomic_store(&gTrusted, -2);
+    usleep(700000);
+    bool isWatched;
+    wrong += memoryNow(&isWatched) != NULL || isWatched || twIsAlive(ours, 0);
+    munmap(ours, sizeof(TWShare));
+    usleep((KEY_MS + 200) * 1000);
+    wrong += shm_open(name, O_RDONLY) >= 0;
+    if (!expect(wrong == 0, "the memory stays after the app has gone, or its name does")) return false;
+    printf("ok: only our app gets the sound, with a key that counts once, and only as long as it runs\n");
+    return true;
+}
+
+static int asks(const char *team, const char *app, const char *program) {
+    posix_spawnattr_t how;
+    posix_spawnattr_init(&how);
+    posix_spawnattr_setflags(&how, POSIX_SPAWN_START_SUSPENDED);
+    char *const words[] = {(char *)program, NULL}, *const nothing[] = {NULL};
+    pid_t process;
+    if (posix_spawn(&process, program, NULL, &how, words, nothing) != 0) {
+        printf("It cannot be started\n");
+        return 2;
+    }
+    gTeam = team, gApp = app;
+    const char *no = refusal(process);
+    kill(process, SIGKILL), waitpid(process, NULL, 0);
+    printf("%s\n", no ? no : "yes");
+    return no != NULL;
 }
 
 int main(int count, char **words) {
     setvbuf(stdout, NULL, _IOLBF, 0);
+    if (count == 5 && strcmp(words[1], "asks") == 0) return asks(words[2], words[3], words[4]);
     const bool isShort = count > 1 && strcmp(words[1], "short") == 0;
     const bool isGood = texts() && ring() && packed() && storage() && (isShort || clocks())
         && withoutLeader() && withLeader() && afterSilence() && inBetween() && following()
-        && everybodyAtOnce();
+        && everybodyAtOnce() && sharedClock() && onlyOurs();
     return isGood ? 0 : 1;
 }

@@ -23,6 +23,7 @@ enum DemoClicks {
         manyChannels(folder)
         onlyListening(folder)
         settings(folder)
+        adapter(folder)
         mouse(folder)
         toggling(folder)
         asking(folder)
@@ -529,6 +530,21 @@ enum DemoClicks {
         hand.check(cue.status == .noDevice && hand.model.heard == nil, "It plays without an output")
         hand.letGo()
         hand.wait("The hint stays for ever") { $0.cueProblem == nil }
+    }
+
+    /// The network adapter is not there. Another one is suggested, and nothing happens until somebody takes it.
+    private static func adapter(_ folder: URL) {
+        let hand = Hand(Demo.Stage(.noInterface), folder, "adapter")
+        hand.wait("It does not say what is missing") { $0.report.missingAdapter != nil }
+        hand.expect(Words.adapterMissing.with("Ethernet"))
+        hand.wait("It suggests nothing") { $0.adapterChoice == "en11" }
+        hand.check(hand.model.engine.setup?.interface == "en7", "It has changed by itself")
+        hand.picture("adapter")
+        hand.press(Words.adapterTake.text)
+        hand.check(hand.model.engine.setup?.interface == "en11", "It does not take the other one")
+        hand.check(hand.model.report.missingAdapter == nil, "It still says that it is missing")
+        hand.check(hand.model.engine.setup?.name == "Stage", "It has changed something else")
+        hand.end()
     }
 
     /// Whoever cancels changes nothing, and the way into the system settings.

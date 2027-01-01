@@ -30,7 +30,8 @@
 #pragma clang diagnostic ignored "-Wnonnull"
 
 enum { PLUGIN = 1, CARD = 0, BACK = 1, DEVICES = 2, MOST = 64, PERIOD = 16384, RING = 32768, RATE = 48000 };
-enum { VERSION = 'tver', CONFIG = 'tcfg', CLIENTS = 'tcli', CLOCK = 'tclk' };   // written like in the app
+// written like in the app
+enum { VERSION = 'tver', CONFIG = 'tcfg', CLIENTS = 'tcli', CLOCK = 'tclk', SHARE = 'tshr' };
 enum { READ = kAudioServerPlugInIOOperationReadInput, WRITE = kAudioServerPlugInIOOperationWriteMix };
 enum { G = kAudioObjectPropertyScopeGlobal };
 enum { I = kAudioObjectPropertyScopeInput, O = kAudioObjectPropertyScopeOutput };
@@ -507,11 +508,12 @@ static const Property PROPERTIES[] = {
     {AT_PLUGIN, kAudioPlugInPropertyTranslateUIDToDevice, 1, BYTES, 4, 0, false, NULL},
 
 #define OWN(where) \
-    {where, kAudioObjectPropertyCustomPropertyInfoList, 1, LIST, 12, 4, false, NULL}, \
+    {where, kAudioObjectPropertyCustomPropertyInfoList, 1, LIST, 12, 5, false, NULL}, \
     {where, VERSION, 1, TEXT, 8, 0, false, gVersion}, \
     {where, CONFIG, 1, THING, 8, 0, true, NULL}, \
     {where, CLIENTS, 1, THING, 8, 0, false, NULL}, \
-    {where, CLOCK, 1, THING, 8, 0, true, NULL}
+    {where, CLOCK, 1, THING, 8, 0, true, NULL}, \
+    {where, SHARE, 1, THING, 8, 0, true, NULL}
     OWN(AT_PLUGIN),
     OWN(AT_BACK),
 
@@ -564,7 +566,7 @@ static const Property PROPERTIES[] = {
 };
 enum { PROPERTY_COUNT = sizeof PROPERTIES / sizeof PROPERTIES[0] };
 
-/// All properties that Apple names in the headers of the SDK, and our four. test.sh writes the list anew
+/// All properties that Apple names in the headers of the SDK, and our five. test.sh writes the list anew
 /// from there.
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
@@ -573,7 +575,7 @@ static const struct { AudioObjectPropertySelector what; const char *name; } ALL[
 #define X(name) {name, #name},
 #include "properties.inc"
 #undef X
-    {VERSION, "tver"}, {CONFIG, "tcfg"}, {CLIENTS, "tcli"}, {CLOCK, "tclk"},
+    {VERSION, "tver"}, {CONFIG, "tcfg"}, {CLIENTS, "tcli"}, {CLOCK, "tclk"}, {SHARE, "tshr"},
 };
 #pragma clang diagnostic pop
 enum { ALL_COUNT = sizeof ALL / sizeof ALL[0] };
@@ -730,10 +732,10 @@ static void properties(AudioObjectID old) {
         if (p->kind == THING) giveBack(room);
         #undef HERE
     }
-    // 13 at the driver, and 5 of them at the back too. At each of the two devices 24 in three scopes, 2 in
+    // 14 at the driver, and 6 of them at the back too. At each of the two devices 24 in three scopes, 2 in
     // two, and the names of channel 1 and of the last one in two. 13 at each of the four streams. If there is
     // only one channel, it is asked for twice.
-    CHECK(there == 13 + 5 + 2 * (24 * 3 + 2 * 2 + 2 * 2) + 4 * 13, "There are %d properties", there);
+    CHECK(there == 14 + 6 + 2 * (24 * 3 + 2 * 2 + 2 * 2) + 4 * 13, "There are %d properties", there);
     printf("ok: %d properties, %d questions with %u channels. %d are there, all others are refused in the "
            "right way\n",
            ALL_COUNT, OBJECTS * ALL_COUNT * 49, K, there);
@@ -783,9 +785,9 @@ static void values(void) {
     }
     CHECK(get(PLUGIN, translate, 3, uids, 4, &size, room) == WRONG_SIZE, "The qualifier is too small");
     CHECK(get(PLUGIN, translate, 8, NULL, 4, &size, room) == WRONG_SIZE, "No qualifier");
-    // Our four properties, the way the audio system must know them to pass the values on.
-    const UInt32 own[4][3] = {
-        {VERSION, 'cfst', 0}, {CONFIG, 'plst', 0}, {CLIENTS, 'plst', 0}, {CLOCK, 'plst', 0}};
+    // Our five properties, the way the audio system must know them to pass the values on.
+    const UInt32 own[5][3] = {{VERSION, 'cfst', 0}, {CONFIG, 'plst', 0}, {CLIENTS, 'plst', 0},
+                              {CLOCK, 'plst', 0}, {SHARE, 'plst', 0}};
     const AudioObjectPropertyAddress custom = ADDRESS(kAudioObjectPropertyCustomPropertyInfoList);
     for (int i = 0; i < 2; i++) {
         const AudioObjectID place = i ? THE_BACK.object : (AudioObjectID)PLUGIN;
@@ -2120,11 +2122,12 @@ static void randomRequests(UInt32 rounds) {
             case 6: {
                 UInt8 *value = malloc(size ? size : 1);
                 for (UInt32 i = 0; i < size; i++) value[i] = (UInt8)randomNumber();
-                // The configuration and the clock are pointers. The audio system never passes on an invented
+                // The configuration, the clock and the key are pointers. The audio system never passes on an invented
                 // one, but all real nonsense behind it. Nothing valid is in here, otherwise everything would
                 // change in the middle.
                 CFTypeRef one = NULL;
-                if ((a.mSelector == CONFIG || a.mSelector == CLOCK) && size >= 8) {
+                const bool isThing = a.mSelector == CONFIG || a.mSelector == CLOCK || a.mSelector == SHARE;
+                if (isThing && size >= 8) {
                     char name[260];
                     UInt32 channels;
                     do {

@@ -386,7 +386,7 @@ static OSStatus askSystem(const AudioObjectPropertyAddress *a, UInt32 qualifierS
 
 /// The real one only passes on what a driver has invented itself if the driver has declared it.
 static bool isPassedOn(AudioObjectID object, AudioObjectPropertySelector what) {
-    if (what != 'tver' && what != 'tcfg' && what != 'tcli' && what != 'tclk') return true;
+    if (what != 'tver' && what != 'tcfg' && what != 'tcli' && what != 'tclk' && what != 'tshr') return true;
     AudioServerPlugInCustomPropertyInfo list[8];
     UInt32 size = 0;
     const AudioObjectPropertyAddress custom = ADDRESS(kAudioObjectPropertyCustomPropertyInfoList);

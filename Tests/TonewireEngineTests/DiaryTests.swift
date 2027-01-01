@@ -26,6 +26,20 @@ import TonewireNet
 
     @Test("One line for everything that changes, and nothing private in it") func lines() {
         var chronicle = Chronicle()
+        var other = Chronicle()
+        func sound(_ way: SoundWay?, _ delay: Int64?, _ seconds: Int64) -> [String] {
+            var sight = Chronicle.Sight()
+            (sight.way, sight.delay) = (way, delay)
+            return other.note(sight, at: seconds * FrameTime.second).filter { $0.hasPrefix("Sound from") }
+        }
+        // The way of the sound at once, and once how long it takes.
+        #expect(sound(nil, nil, 0).isEmpty)
+        #expect(sound(.shared, 8_049_000, 1) == ["Sound from programs: without the microphone"])
+        #expect(sound(.shared, 8_049_000, 10).isEmpty && sound(.shared, nil, 11).isEmpty)
+        #expect(sound(.shared, 8_049_000, 12) == ["Sound from programs: 8.0 ms until it leaves, 0 dropouts"])
+        #expect(sound(.shared, 9_000_000, 99).isEmpty)
+        #expect(sound(.microphone(.refused("it is another app")), nil, 100)
+            == ["Sound from programs: through the microphone, because it is another app"])
         let secret = "00-00-5E-FF-FE-00-53-02"
         let clock = PTPClock(announced: "ptp=IEEE1588-2008:\(secret):0")!
         let home = KnownNetwork(id: "abcdef", hasRouter: true, range: "192.0.2.0/24", lastSeen: 1)

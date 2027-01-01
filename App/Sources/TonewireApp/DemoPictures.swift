@@ -53,6 +53,8 @@ enum DemoPictures {
             ("details-incoming", Stage(.green, channels: 8, incoming: some), false),
             ("details-reason", Stage(.green, channels: 8, incoming: some), false),
             ("details-microphone", Stage(.microphoneDenied, channels: 2), false),
+            ("status-2-adapter", Stage(.noInterface, channels: 2), false),
+            ("status-64-adapter", Stage(.noInterface, channels: 64, incoming: eight), false),
         ]
         // Some reasons only show when it is certain that they do not go away by themselves.
         var isTooHigh = draw(pages, after: 6, folder)

@@ -27,7 +27,7 @@ final class Waker: Sendable {
 
 /// Runs something on a thread of its own. The result is the number of the error, or 0: the system does not
 /// always have a thread to give.
-func startThread(
+package func startThread(
     _ name: StaticString, isRealTime: Bool = false, _ work: @escaping @Sendable () -> Void
 ) -> Int32 {
     final class Task: Sendable {

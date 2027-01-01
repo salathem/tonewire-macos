@@ -82,6 +82,8 @@ package struct NetworkRules: Sendable {
     private var isUnproven = false
     /// Somebody has decided something while this cable was in.
     private var hasAnswered = false
+    /// The program was away for a moment, and not the cable, see `resume`.
+    private var isSameCable = false
 
     package init(networks: [KnownNetwork], wantsToSend: Bool) {
         self.networks = networks
@@ -89,7 +91,21 @@ package struct NetworkRules: Sendable {
         cutList()
     }
 
+    /// This program has begun anew, and the one before was in this network until `left`. If our address is
+    /// still the same, it goes on there at once, as if the cable had been out for a moment. Without this, the
+    /// router would have to answer once more, and the system sometimes asks it only after a minute.
+    ///
+    /// `isSameCable`: it was in all the time. Then the router need not show either that it is the same.
+    package mutating func resume(_ id: String, _ ours: UInt32, left: Int64, isSameCable: Bool) {
+        guard connection == 0, state == .away, networks.contains(where: { $0.id == id }) else { return }
+        (connection, before, address, awaySince) = (1, .here(id), ours, left)
+        self.isSameCable = isSameCable
+    }
+
     // MARK: - What may go out
+
+    /// It is certain that we are there: the router has answered since the cable is in.
+    package var isProven: Bool { here != nil && !isUnproven }
 
     package var here: KnownNetwork? { network(state) }
 
@@ -107,7 +123,15 @@ package struct NetworkRules: Sendable {
         guard wantsToSend else { return false }
         guard !asksFirst else { return place?.sends == true }
         // Also before it is certain where we are: that can take a minute.
-        return (state != .away || before != .away) && place?.sends != false
+        return (state != .away || before != .away) && place?.sends != false && !mayBeRefused
+    }
+
+    /// It is not certain yet where we are, but it could be a network where somebody has said no: our address
+    /// would fit there. Then it is worth waiting. If it is another one after all, or if the router does not
+    /// answer within a minute, sound goes out.
+    private var mayBeRefused: Bool {
+        guard state == .recognising, let address else { return false }
+        return networks.contains { $0.sends == false && $0.mayContain(address) }
     }
 
     /// Whoever sends must have allowed that here first. Somebody who only listens can lead the clock all the
@@ -156,7 +180,7 @@ package struct NetworkRules: Sendable {
     /// The cable is out, and when it comes back that is another connection.
     private mutating func forget() {
         guard before != .away else { return }
-        before = .away
+        (before, isSameCable) = (.away, false)
         connection += 1
     }
 
@@ -173,10 +197,11 @@ package struct NetworkRules: Sendable {
         }
         if state == .away {
             if case .here = before, ours == address, now - awaySince < Self.forgivesCable {
-                (state, before, since, isUnproven) = (before, .away, now, true)
+                (state, before, since, isUnproven) = (before, .away, now, !isSameCable)
             } else {
                 begin(at: now)
             }
+            isSameCable = false
         } else if ours != address {
             begin(at: now)
         }

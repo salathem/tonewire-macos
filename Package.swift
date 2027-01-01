@@ -33,10 +33,13 @@ let package = Package(
         // card. It opens no card. Whoever does calls it.
         .target(
             name: "TonewireAudio", dependencies: ["TonewireNet", "TonewireCore"], swiftSettings: optimized),
+        // What the sound card shares with the app, and where it lies. The driver is built with the same file.
+        .target(name: "TonewireShare", path: "Driver/Share"),
         // Sends whatever goes into the sound card "Tonewire", for ever and without anybody. The only part
         // that opens an audio device.
         .target(
-            name: "TonewireEngine", dependencies: ["TonewireAudio", "TonewireNet", "TonewireCore"],
+            name: "TonewireEngine",
+            dependencies: ["TonewireAudio", "TonewireNet", "TonewireCore", "TonewireShare"],
             swiftSettings: optimized + demo),
         // The windows and the texts, as a library, so that tests can use them too.
         .target(

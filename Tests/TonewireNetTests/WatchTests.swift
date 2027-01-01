@@ -23,6 +23,8 @@ final class PretendedNetwork: Sendable {
         var hangsFor = 0.0
         /// If it is there, the router is in this file, for a test with two processes.
         var routerFile: String?
+        var boot: String? = "first"
+        var link: String? = "1"
     }
     let content = Mutex(Content())
 
@@ -35,7 +37,8 @@ final class PretendedNetwork: Sendable {
     }
 
     func watch(
-        _ clock: NetworkClock, _ networks: [KnownNetwork] = [], wantsToSend: Bool = true
+        _ clock: NetworkClock, _ networks: [KnownNetwork] = [], wantsToSend: Bool = true,
+        left: LeftPlace? = nil
     ) -> NetworkWatch {
         Loopback.mustBeLoopback(Loopback.interface)
         return NetworkWatch(
@@ -43,8 +46,9 @@ final class PretendedNetwork: Sendable {
                 interface: Loopback.interface, place: { _ in self.content.withLock(\.place) },
                 sighting: { _, ours in self.sighting(ours) },
                 isWiFi: { _ in self.content.withLock(\.isWiFi) },
-                slept: { self.content.withLock(\.slept) }, secondsSince1970: { 1_798_761_600 }),
-            clock, networks, wantsToSend)
+                slept: { self.content.withLock(\.slept) }, secondsSince1970: { 1_798_761_600 },
+                link: { _ in self.content.withLock(\.link) }, boot: { self.content.withLock(\.boot) }),
+            clock, networks, wantsToSend, left: left)
     }
 
     private func sighting(_ ours: UInt32?) -> NetworkSighting {
@@ -236,6 +240,52 @@ extension LoopbackTests {
         /// Everything that is announced, whoever says it.
         private func announcements(of speaker: Speaker) -> Eavesdropper {
             Eavesdropper(IPv4.text(SendTarget.announcementGroup), speaker.announcementPort)
+        }
+
+        @Test("Begun anew within a moment: it knows at once where it is. But not after a sleep or a start")
+        func resumes() async throws {
+            let network = PretendedNetwork()
+            // Without a router it usually takes five seconds until that is certain.
+            network.change { $0.router = nil }
+            let old = network.watch(LoopbackClocks([]).follower())
+            #expect(old.left == nil)
+            old.start {}
+            #expect(await until(15) { if case .asking = old.status { true } else { false } })
+            #expect(old.left == nil, "Nobody has decided anything")
+            old.answer(sends: true)
+            let (left, networks) = (try #require(old.left), old.networks)
+            old.stop()
+            #expect(try JSONDecoder().decode(LeftPlace.self, from: JSONEncoder().encode(left)) == left)
+
+            func begins(
+                _ change: (inout PretendedNetwork.Content) -> Void,
+                _ edit: (inout LeftPlace) -> Void = { _ in }
+            ) async -> Bool {
+                let before = network.content.withLock(\.self)
+                var left = left
+                edit(&left)
+                network.change(change)
+                let new = network.watch(LoopbackClocks([]).follower(), networks, left: left)
+                new.start {}
+                let isThere = await until(1) { if case .allowed = new.status { true } else { false } }
+                new.stop()
+                network.change { $0 = before }
+                return isThere
+            }
+            #expect(await begins { _ in })
+            // The cable may have been out. Then it goes on too, but the router has to show itself.
+            #expect(await begins { $0.link = "2" })
+            #expect(await !begins { $0.boot = "second" })
+            #expect(await !begins { $0.boot = nil })
+            #expect(await !begins { $0.slept = FrameTime.second })
+            #expect(await !begins({ _ in }) { $0.interface = "en99" })
+            #expect(await !begins({ _ in }) { $0.time -= 61 * FrameTime.second })
+            #expect(await !begins({ _ in }) { $0.time += 61 * FrameTime.second })
+            #expect(await !begins({ _ in }) { $0.network = "0" })
+            // What the system says about this computer, without showing anything of it.
+            #expect(LeftPlace.boot()?.count == 36 && LeftPlace.link("en99") == nil)
+            #expect(LeftPlace.link(Loopback.interface) == LeftPlace.link(Loopback.interface))
+            #expect(LeftPlace.link(Loopback.interface) != nil)
         }
 
         @Test("An unknown network: not a single packet until somebody answers")

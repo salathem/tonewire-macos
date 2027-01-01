@@ -48,6 +48,8 @@ public final class NetworkWatch: Sendable {
         var secondsSince1970: @Sendable () -> Int64 = { Int64(time(nil)) }
         /// For the rules. A test can let a minute pass in a moment.
         var now: @Sendable () -> Int64 = { HostClock.now }
+        var link: @Sendable (_ interface: String) -> String? = LeftPlace.link
+        var boot: @Sendable () -> String? = LeftPlace.boot
     }
 
     private struct Content {
@@ -93,17 +95,30 @@ public final class NetworkWatch: Sendable {
     ///   - networks: What `networks` was the last time. **If it cannot be read, give an empty list:** then
     ///     nothing is allowed anywhere, and it asks again.
     ///   - wantsToSend: `false`: this computer only listens, and nobody has to be asked.
+    ///   - left: Where the program was before it began anew, see `left`.
     public convenience init(
-        interface: String, domain: UInt8 = 0, networks: [KnownNetwork], wantsToSend: Bool
+        interface: String, domain: UInt8 = 0, networks: [KnownNetwork], wantsToSend: Bool,
+        left: LeftPlace? = nil
     ) {
         self.init(
             Setup(interface: interface), NetworkClock(interface: interface, domain: domain), networks,
-            wantsToSend)
+            wantsToSend, left: left)
     }
 
-    init(_ setup: Setup, _ clock: NetworkClock, _ networks: [KnownNetwork], _ wantsToSend: Bool) {
+    init(
+        _ setup: Setup, _ clock: NetworkClock, _ networks: [KnownNetwork], _ wantsToSend: Bool,
+        left: LeftPlace? = nil
+    ) {
         (self.setup, self.clock) = (setup, clock)
-        content = Mutex(Content(rules: NetworkRules(networks: networks, wantsToSend: wantsToSend)))
+        var rules = NetworkRules(networks: networks, wantsToSend: wantsToSend)
+        if let left, left.interface == setup.interface, left.boot == setup.boot(), left.time <= setup.now(),
+            // The clock of the rules stands still while the computer sleeps, and then it may be elsewhere.
+            abs(setup.slept() - left.slept) < FrameTime.second / 2
+        {
+            let isSameCable = left.link != nil && left.link == setup.link(setup.interface)
+            rules.resume(left.network, left.address, left: left.time, isSameCable: isSameCable)
+        }
+        content = Mutex(Content(rules: rules))
     }
 
     deinit { stop() }
@@ -119,6 +134,24 @@ public final class NetworkWatch: Sendable {
 
     /// Ours, as somebody saw it last. `nil`: there is none.
     public var address: UInt32? { content.withLock { $0.place?.address } }
+
+    /// Where we are now, for the next one if this program is about to end. Whoever begins within a minute after
+    /// that, and gives it to a new watch, need not find out anew which network this is. `nil`: it is not
+    /// certain, or nobody has decided anything here.
+    public var left: LeftPlace? {
+        guard let boot = setup.boot() else { return nil }
+        let here = content.withLock { content -> (network: KnownNetwork, address: UInt32)? in
+            guard content.obstacle == nil, content.rules.isProven, let network = content.rules.here,
+                  network.sends != nil, let address = content.place?.address
+            else { return nil }
+            return (network, address)
+        }
+        return here.map {
+            LeftPlace(
+                interface: setup.interface, network: $0.network.id, address: $0.address, time: setup.now(),
+                slept: setup.slept(), boot: boot, link: setup.link(setup.interface))
+        }
+    }
 
     /// The clock begins anew, if anybody needs it. Whoever follows it goes on at the last speed meanwhile.
     public func reopenClock() { content.withLock { if $0.clockRuns { clock.start() } } }

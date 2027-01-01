@@ -30,7 +30,7 @@ public protocol SoundCard: Sendable {
     func configure(name: String?, channels: Int)
 
     /// macOS asks the user whether we may take the sound. The answer shows in `look`. Only `toNetwork` needs
-    /// it.
+    /// it, and only if the sound comes through a microphone, see `CardState.way`.
     func askForPermission()
 
     /// Takes the sound from now on. If this side was open, it is closed first. `frames`: so many should come
@@ -81,19 +81,24 @@ public struct CardState: Equatable, Sendable {
     /// `nil`: the audio system has not loaded it, so there is nothing to open.
     public var driver: Driver?
     public var permission: Permission
+    /// How what programs play would come to us if somebody opened `toNetwork` now, or how it comes already.
+    public var way: SoundWay
     /// What was opened last is still open, and still the same. If not, but blocks come all the same, that
     /// counts more.
     public var intact: Set<CardSide>
+    /// Nobody has to allow anything, or somebody has.
+    var mayTakeSound: Bool { way == .shared || permission == .granted }
     /// Those that use the card right now, to play or to record.
     public var programs: [Program]
 
     public init(
-        isInstalled: Bool, driver: Driver?, permission: Permission, intact: Set<CardSide> = [],
-        programs: [Program] = []
+        isInstalled: Bool, driver: Driver?, permission: Permission, way: SoundWay = .microphone(.olderCard),
+        intact: Set<CardSide> = [], programs: [Program] = []
     ) {
         self.isInstalled = isInstalled
         self.driver = driver
         self.permission = permission
+        self.way = way
         self.intact = intact
         self.programs = programs
     }

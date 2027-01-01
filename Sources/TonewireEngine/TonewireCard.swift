@@ -10,6 +10,10 @@ import TonewireNet
 
 /// The real sound card, through Core Audio.
 ///
+/// What programs play comes to us through the memory that the card shares with this app, see `SharedSound`.
+/// If that does not work, for whatever reason, it comes through the inputs of the back, like in every version
+/// before 0.4.0. Only then macOS asks for the microphone.
+///
 /// **It only ever opens the back of our own card, by its fixed UID.** It never lists other devices, and never
 /// changes anything about them, also not which one is the usual one.
 public final class TonewireCard: SoundCard {
@@ -17,11 +21,15 @@ public final class TonewireCard: SoundCard {
     private static let bundle = "/Library/Audio/Plug-Ins/HAL/Tonewire.driver"
     /// What only our driver has: `tcfg` is a dictionary with `name` and `channels`, `tcli` a list of
     /// programs, and `tver` its version as a text. The back answers for the whole driver. Since version 2,
-    /// `tclk` is a dictionary that says where its clock is, and with `ppm` in it, it can be led.
+    /// `tclk` is a dictionary that says where its clock is, and with `ppm` in it, it can be led. Since
+    /// version 3, `tshr` leads to the memory with what programs play. Driver/TonewireDriver.c says how.
     private static let config: AudioObjectPropertySelector = 0x7463_6667
     private static let clients: AudioObjectPropertySelector = 0x7463_6C69
     private static let version: AudioObjectPropertySelector = 0x7476_6572
     private static let clock: AudioObjectPropertySelector = 0x7463_6C6B
+    private static let share: AudioObjectPropertySelector = 0x7473_6872
+    /// The first one that shares its sound.
+    private static let driverThatShares = 3
 
     /// What macOS lets us do. Only a test has another one, because otherwise macOS would ask the user.
     struct Access: Sendable {
@@ -46,6 +54,35 @@ public final class TonewireCard: SoundCard {
         var isBroken = false
     }
 
+    /// The same without a microphone.
+    private struct Shared {
+        let device: AudioObject
+        let sound: SharedSound
+        let channels: Int
+        let since: Int64
+        /// So many blocks had come before.
+        let blocks: Int
+        var isBroken = false
+    }
+
+    /// Whether it works without a microphone. Nobody tries that again and again: every attempt would be a
+    /// pause.
+    private struct Sharing {
+        /// `nil`: nothing is known against it.
+        private(set) var obstacle: SoundWay.Obstacle?
+        /// So often one after the other.
+        private var failures = 0
+
+        mutating func worked() { failures = 0 }
+        /// Something may go wrong once. But if it is certain that it never works, nobody has to wait.
+        mutating func failed(_ new: SoundWay.Obstacle, isCertain: Bool = false) {
+            failures += 1
+            if isCertain || failures > 1 { obstacle = new }
+        }
+    }
+    /// Whoever closes it earlier does not know anything yet.
+    private static let knowsAfter = FrameTime.second
+
     private final class Flag: Sendable {
         private let isSet = Atomic(false)
         func set() { isSet.store(true, ordering: .relaxed) }
@@ -59,8 +96,12 @@ public final class TonewireCard: SoundCard {
     }
 
     private let access: Access
-    // Data races: only the one thread that uses the card touches these three, see `SoundCard`.
+    /// Somebody wants it to come through the microphone, although it would also work without.
+    private let usesMicrophone: Bool
+    // Data races: only the one thread that uses the card touches these five, see `SoundCard`.
     private nonisolated(unsafe) var opened: [CardSide: Opened] = [:]
+    private nonisolated(unsafe) var shared: Shared?
+    private nonisolated(unsafe) var sharing = Sharing()
     private nonisolated(unsafe) var attention = Attention()
     private nonisolated(unsafe) var changed: @Sendable () -> Void = {}
     /// According to Apple nothing from before is valid then, not even a listener.
@@ -69,8 +110,12 @@ public final class TonewireCard: SoundCard {
     private let fromNetwork = BlockCounter()
     private let queue = DispatchQueue(label: "org.tonewire.card")
 
-    public convenience init() { self.init(.microphone) }
-    init(_ access: Access) { self.access = access }
+    public convenience init(usesMicrophone: Bool = false) {
+        self.init(.microphone, usesMicrophone: usesMicrophone)
+    }
+    init(_ access: Access, usesMicrophone: Bool = false) {
+        (self.access, self.usesMicrophone) = (access, usesMicrophone)
+    }
 
     public func blocks(_ side: CardSide) -> Int { counter(side).value }
     private func counter(_ side: CardSide) -> BlockCounter { side == .toNetwork ? toNetwork : fromNetwork }
@@ -87,17 +132,28 @@ public final class TonewireCard: SoundCard {
     public func look() -> CardState {
         if wasRestarted.take() {
             for side in CardSide.allCases { opened[side]?.isBroken = true }
+            shared?.isBroken = true
+            // Perhaps there is another driver now.
+            sharing = Sharing()
             listen(to: nil)
             attention.system.forEach { $0.end() }
             attention.system = []
         }
         let device = Self.find()
         listen(to: device)
+        let driver = device.map(Self.driver)
+        var intact = Set(opened.filter { Self.isIntact($0.value, $0.key, device) }.keys)
+        if let shared, Self.isIntact(shared, device) { intact.insert(.toNetwork) }
         return CardState(
             isInstalled: device != nil || FileManager.default.fileExists(atPath: Self.bundle),
-            driver: device.map(Self.driver), permission: access.permission(),
-            intact: Set(opened.filter { Self.isIntact($0.value, $0.key, device) }.keys),
+            driver: driver, permission: access.permission(), way: way(driver?.version), intact: intact,
             programs: device.map(Self.programs) ?? [])
+    }
+
+    private func way(_ version: Int?) -> SoundWay {
+        if usesMicrophone { return .microphone(.chosen) }
+        guard version ?? 0 >= Self.driverThatShares else { return .microphone(.olderCard) }
+        return sharing.obstacle.map(SoundWay.microphone) ?? .shared
     }
 
     /// If the driver does not say how many channels it has, the card itself does. Then at least that works.
@@ -116,6 +172,12 @@ public final class TonewireCard: SoundCard {
             guard one["playing"] as? Bool == true, let process = one["pid"] as? Int32 else { return nil }
             return Program(process: process, bundle: one["bundle"] as? String)
         }.sorted { $0.process < $1.process }
+    }
+
+    private static func isIntact(_ shared: Shared, _ device: AudioObject?) -> Bool {
+        device == shared.device && !shared.isBroken
+            && shared.device.value(kAudioDevicePropertyDeviceIsAlive) == 1
+            && shared.device.channels(scope(.toNetwork)) == shared.channels
     }
 
     private static func isIntact(_ opened: Opened, _ side: CardSide, _ device: AudioObject?) -> Bool {
@@ -180,6 +242,20 @@ public final class TonewireCard: SoundCard {
     }
 
     public func open(channels: Int, frames: Int, into toNetwork: CardToNetwork) throws(CardFailure) {
+        close(.toNetwork)
+        guard let device = Self.find() else { throw CardFailure(kAudioHardwareBadDeviceError) }
+        if way(Self.driver(device).version) == .shared {
+            try Self.expect(channels, toNetwork.rate, .toNetwork, at: device)
+            do throws(SharingFailure) { return try share(device, frames, into: toNetwork) } catch {
+                // The one after the next takes the other way. Whoever calls has to look before that, because it
+                // may need a permission.
+                sharing.failed(error.obstacle, isCertain: error.isCertain)
+                throw CardFailure()
+            }
+        }
+        // Perhaps it was only just decided that it needs the microphone, and nobody has asked for it yet. Then
+        // no call below would return until the user has answered.
+        guard access.permission() == .granted else { throw CardFailure() }
         let sound = CardSound(into: toNetwork, counting: self.toNetwork)
         try open(.toNetwork, channels, frames, toNetwork.rate) { _, input, time, _, _ in
             sound.take(input, time)
@@ -195,6 +271,40 @@ public final class TonewireCard: SoundCard {
         }
     }
 
+    /// The card only gives its sound to this app. So it first gives a key, and wants it back: only then it is
+    /// certain who asks. What it says after that is the name of the memory.
+    private func share(
+        _ device: AudioObject, _ frames: Int, into toNetwork: CardToNetwork
+    ) throws(SharingFailure) {
+        func ask() -> [String: Any] { device.thing(Self.share) as? [String: Any] ?? [:] }
+        let answer = ask()
+        if let no = answer["no"] as? String { throw SharingFailure(.refused(no), isCertain: true) }
+        guard let key = answer["key"] as? String else { throw SharingFailure(.failed(0)) }
+        device.set(Self.share, to: ["key": key] as CFDictionary)
+        let second = ask()
+        guard let name = second["name"] as? String else {
+            throw SharingFailure(.failed((second["problem"] as? NSNumber)?.int32Value ?? 0))
+        }
+        let memory = try SharedMemory(name)
+        let sound = SharedSound(memory, frames: frames, into: toNetwork, counting: self.toNetwork)
+        let problem = sound.start()
+        guard problem == 0 else { throw SharingFailure(.failed(problem)) }
+        shared = Shared(
+            device: device, sound: sound, channels: toNetwork.channels, since: HostClock.now,
+            blocks: self.toNetwork.value)
+    }
+
+    /// Our driver has only this rate and this format. If macOS says anything else, it is still changing.
+    private static func expect(
+        _ channels: Int, _ rate: Double, _ side: CardSide, at device: AudioObject
+    ) throws(CardFailure) {
+        let formats = device.formats(scope(side))
+        guard device.channels(scope(side)) == channels,
+              device.value(kAudioDevicePropertyNominalSampleRate, as: Float64.self) == rate,
+              !formats.isEmpty, formats.allSatisfy(isReadable)
+        else { throw CardFailure() }
+    }
+
     /// The block runs right on the real-time thread. It holds on to everything it needs, so even a last call
     /// that comes late does no harm.
     private func open(
@@ -203,12 +313,7 @@ public final class TonewireCard: SoundCard {
     ) throws(CardFailure) {
         close(side)
         guard let device = Self.find() else { throw CardFailure(kAudioHardwareBadDeviceError) }
-        // Our driver has only this rate and this format. If macOS says anything else, it is still changing.
-        let formats = device.formats(Self.scope(side))
-        guard device.channels(Self.scope(side)) == channels,
-              device.value(kAudioDevicePropertyNominalSampleRate, as: Float64.self) == rate,
-              !formats.isEmpty, formats.allSatisfy(Self.isReadable)
-        else { throw CardFailure() }
+        try Self.expect(channels, rate, side, at: device)
 
         // Only for this program: macOS must never take a card for us alone.
         AudioObject.system.set(kAudioHardwarePropertyHogModeIsAllowed, to: UInt32(0))
@@ -238,9 +343,25 @@ public final class TonewireCard: SoundCard {
     }
 
     public func close(_ side: CardSide) {
+        if side == .toNetwork { stopSharing() }
         guard let old = opened.removeValue(forKey: side) else { return }
         // Both report an error if the device has already gone. Then there is nothing left to do.
         _ = AudioDeviceStop(old.device.id, old.procedure)
         _ = AudioDeviceDestroyIOProcID(old.device.id, old.procedure)
+    }
+
+    private func stopSharing() {
+        guard let old = shared else { return }
+        shared = nil
+        old.sound.stop()
+        // Then the card need not notice by itself that nobody reads any more. An error does not matter.
+        old.device.set(Self.share, to: ["end": true] as CFDictionary)
+        // A card that always dies after a moment is no better than one that never lives.
+        let (played, passed) = ((toNetwork.value - old.blocks) * old.sound.length, HostClock.now - old.since)
+        if played >= passed / 2 {
+            sharing.worked()
+        } else if !old.isBroken, passed >= Self.knowsAfter {
+            sharing.failed(.lifeless)
+        }
     }
 }

@@ -70,6 +70,7 @@ private final class PretendedRoom: Room {
     }
     func stop() { content.withLock { ($0.stops, $0.changed) = ($0.stops + 1, {}) } }
     var place: NetworkWatch.Status { now.place }
+    var left: LeftPlace? { nil }
     var withoutAddressSince: Int64? { now.withoutAddressSince }
     var networks: [KnownNetwork] { now.networks }
     func wantToSend(_ yes: Bool) { change { $0.wantsToSend = yes } }

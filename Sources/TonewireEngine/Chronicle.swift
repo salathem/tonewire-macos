@@ -23,12 +23,17 @@ struct Chronicle {
         var hasCard = false
         /// So often sound was missing between the card and the network.
         var dropouts = 0
+        /// How the sound of programs comes to us, and how long it takes until it leaves. `nil`: nothing goes
+        /// out.
+        var way: SoundWay?
+        var delay: Int64?
 
         static func == (one: Self, other: Self) -> Bool {
             one.interface == other.interface && one.asksFirst == other.asksFirst && one.address == other.address && one.place == other.place
                 && one.clock == other.clock && one.light == other.light && one.isSending == other.isSending
                 && one.cannotAnnounce == other.cannotAnnounce && one.hasCard == other.hasCard
-                && one.dropouts == other.dropouts && one.incoming.count == other.incoming.count
+                && one.dropouts == other.dropouts && one.way == other.way
+                && one.incoming.count == other.incoming.count
                 && one.incoming.allSatisfy { slot, it in
                     other.incoming[slot].map { $0.address == it.address && $0.state == it.state } == true
                 }
@@ -38,6 +43,8 @@ struct Chronicle {
     private var last: Sight?
     /// Every clock gets a number: its name would be the hardware address of a device.
     private var clocks: [PTPClock] = []
+    /// The last way of the sound, since when, and whether its delay was written down.
+    private var way: (is: SoundWay, since: Int64, isMeasured: Bool)?
     /// Dropouts since this minute began.
     private var minute: (begin: Int64, dropouts: Int)?
 
@@ -70,8 +77,37 @@ struct Chronicle {
             let address = one?.address ?? before?.address ?? ""
             lines.append("Receiving \(slot + 1) (\(address)): \(one.map { Self.word($0.state) } ?? "removed")")
         }
+        lines += sound(new, at: now)
         if let missing = dropouts(new, at: now) { lines.append(missing) }
         return lines
+    }
+
+    /// The number only says something once it has run for a while.
+    private static let settles = 10 * FrameTime.second
+
+    private mutating func sound(_ new: Sight, at now: Int64) -> [String] {
+        guard let current = new.way else { return [] }
+        guard let last = way, last.is == current else {
+            way = (current, now, false)
+            return ["Sound from programs: \(Self.word(current))"]
+        }
+        guard !last.isMeasured, now - last.since >= Self.settles, let delay = new.delay else { return [] }
+        way?.isMeasured = true
+        let tenths = Int((Double(delay) / 100_000).rounded())
+        let time = "\(tenths / 10).\(tenths % 10) ms until it leaves"
+        return ["Sound from programs: \(time), \(new.dropouts) dropouts"]
+    }
+
+    static func word(_ way: SoundWay) -> String {
+        switch way {
+        case .shared: "without the microphone"
+        case .microphone(.chosen): "through the microphone, because somebody has chosen that here"
+        case .microphone(.olderCard): "through the microphone, because the sound card is an older version"
+        case .microphone(.refused(let why)): "through the microphone, because \(why)"
+        case .microphone(.failed(let number)):
+            "through the microphone, because the shared memory does not open (\(number))"
+        case .microphone(.lifeless): "through the microphone, because nothing comes into the shared memory"
+        }
     }
 
     private func place(_ new: Sight, _ old: Sight) -> String? {

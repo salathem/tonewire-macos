@@ -36,6 +36,8 @@ public struct Report: Equatable, Sendable {
     public var descriptions: [Description] = []
     /// Of the driver. It rises whenever that changes. `nil`: it is not there.
     public var cardVersion: Int?
+    /// How what programs play comes to us. `nil`: the card is not there.
+    public var way: SoundWay?
     /// The driver of the sound card is on this Mac.
     public var hasCard = true
     /// It is older than the one that belongs to this app.
@@ -46,6 +48,9 @@ public struct Report: Equatable, Sendable {
     public var place: NetworkWatch.Status?
     /// The cable is in, but nobody has given this computer an address for long.
     public var lacksAddress = false
+    /// The network adapter that somebody has chosen is not there. Another one has to be chosen, or this one
+    /// plugged in again.
+    public var missingAdapter: MissingAdapter?
     /// Everything that somebody has chosen to hear, by its inputs.
     public var incoming: [IncomingReport] = []
     /// How late what goes out is because of this computer, in nanoseconds: from the moment a program plays it
@@ -91,6 +96,8 @@ public enum Light: Equatable, Sendable {
     case orange(Reason)
     /// Nothing goes out in this network, because somebody wants it that way, and nothing comes in either.
     case off
+
+    var isWorking: Bool { self == .green || self == .yellow }
 }
 
 /// Why no sound comes out at the other end. If there are several reasons, the first one that somebody can do
