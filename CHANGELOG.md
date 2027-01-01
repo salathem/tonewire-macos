@@ -8,6 +8,7 @@
 - Programs that record what Tonewire receives still use the inputs of the card, and macOS still asks for those programs.
 - **A network adapter is recognised by its hardware.** If it is plugged in elsewhere and macOS gives it another name, Tonewire finds it. If it is missing, the window says so, and another one can be chosen right there. It never changes to another adapter by itself.
 - With "Ask first in new networks" turned off, it could send for a few seconds in a network where somebody had said "Not here", until it was certain which one it is. Now it waits for that, if its address would fit into such a network. Everywhere else it still sends at once.
+- After another number of channels was chosen while no cable was in, the window could go on showing the old number, cut off at both sides. This is fixed.
 - **"Restart Tonewire" is faster** where macOS does not say who the router is. Tonewire now goes on in the network where it was a moment ago, and no longer waits for the router to answer once more. That could take 45 seconds.
 
 ## 0.3.3

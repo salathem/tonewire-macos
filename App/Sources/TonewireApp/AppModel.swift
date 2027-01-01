@@ -506,8 +506,8 @@ import TonewireNet
             notice = .notSaved
             return
         }
-        report = engine.report
-        facts = SetupFacts(report)
+        // Everything in the window, not only the report: perhaps nothing else ever changes after this.
+        look(after: 0)
         let isFirst = page == .setup(isFirst: true)
         page = memory.hasAskedAboutLogin ? .status : .loginQuestion
         approve(setup, draft, isFirst: isFirst, isElsewhere: setup.interface != interface)

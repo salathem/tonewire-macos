@@ -19,14 +19,24 @@ enum DemoClicks {
             NSSelectorFromString("accessibilitySetValue:forAttribute:"), with: true,
             with: "AXEnhancedUserInterface")
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        firstTime(folder)
-        manyChannels(folder)
-        onlyListening(folder)
-        settings(folder)
-        adapter(folder)
-        mouse(folder)
-        toggling(folder)
-        asking(folder)
+        let all: [(name: String, clicks: (URL) -> Void)] = [
+            ("firstTime", firstTime),
+            ("manyChannels", manyChannels),
+            ("onlyListening", onlyListening),
+            ("settings", settings),
+            ("adapter", adapter),
+            ("fewerChannels", fewerChannels),
+            ("mouse", mouse),
+            ("toggling", toggling),
+            ("asking", asking),
+        ]
+        // Separated by commas, so that several can run at the same time. Without it: all.
+        let wanted = ProcessInfo.processInfo.environment["TONEWIRE_CLICKS"]?.split(separator: ",").map(String.init)
+        for name in wanted ?? [] where !all.contains(where: { $0.name == name }) {
+            print("FAILED: there is no «\(name)»")
+            exit(1)
+        }
+        for one in all where wanted?.contains(one.name) != false { one.clicks(folder) }
         print("ok: every page")
         exit(0)
     }
@@ -545,6 +555,34 @@ enum DemoClicks {
         hand.check(hand.model.report.missingAdapter == nil, "It still says that it is missing")
         hand.check(hand.model.engine.setup?.name == "Stage", "It has changed something else")
         hand.end()
+    }
+
+    /// From 16 channels to 8 and back. Afterwards the window looks like one that has begun with them.
+    private static func fewerChannels(_ folder: URL) {
+        for (scene, name) in [(PretendedScene.noInterface, "fewer-adapter"), (.green, "fewer")] {
+            let other = Hand(Demo.Stage(scene, channels: 8), folder, name + "-fresh")
+            other.wait("There is no window") { $0.report.setup?.channels == 8 }
+            other.picture("8")
+            let size = other.size
+            other.end()
+            let hand = Hand(Demo.Stage(scene, channels: 16), folder, name)
+            hand.wait("There is no window") { $0.report.setup?.channels == 16 }
+            hand.picture("16")
+            for channels in [8, 16, 8] {
+                hand.press(Words.changeSettings.text)
+                hand.press(Words.channelCount(channels))
+                hand.press(Words.done.text)
+                if hand.model.notice != nil { hand.answer(Words.changeTitle.text, Words.changeButton) }
+                hand.picture("at-once-\(channels)")
+                hand.wait("It has other channels") { $0.report.setup?.channels == channels }
+                hand.check(
+                    hand.model.sending.channels == channels && hand.model.receiving.channels == channels,
+                    "The window still shows the old channels")
+                hand.picture("\(channels)")
+            }
+            hand.check(hand.size == size, "The window is \(hand.size), and a new one is \(size)")
+            hand.end()
+        }
     }
 
     /// Whoever cancels changes nothing, and the way into the system settings.

@@ -52,18 +52,32 @@ card() {
 App/build.sh --demo "$B" || exit 1
 APP="$B/Tonewire Demo.app/Contents/MacOS/Tonewire"
 
+# Everything at the same time: each of them has its own window and its own folder.
 window() {
-    local l
+    local l part name
+    local -A parts=(first firstTime,manyChannels pages onlyListening,settings,adapter fewer fewerChannels
+        mouse mouse details toggling,asking)
+    local -A running
     for l in en de; do
-        nice -n 12 "$APP" --demo --clicks "$B/clicks-$l" -AppleLanguages "($l)" > "$B/clicks-$l.txt" 2>&1 || {
-            grep -aE "^(FAILED|On the page)" "$B/clicks-$l.txt" | cut -c1-600
-            fail "Clicking ($l)"
-        }
+        for name part in ${(kv)parts}; do
+            TONEWIRE_CLICKS=$part nice -n 12 "$APP" --demo --clicks "$B/clicks-$l-$name" -AppleLanguages "($l)" \
+                > "$B/clicks-$l-$name.txt" 2>&1 &
+            running[clicks-$l-$name]="$!"
+        done
+        nice -n 12 "$APP" --demo --pictures "$B/pages-$l" -AppleLanguages "($l)" > "$B/pages-$l.txt" 2>&1 &
+        running[pages-$l]="$!"
+    done
+    local -a bad
+    for name in ${(ko)running}; do wait $running[$name] || bad+=($name); done
+    for name in $bad; do
+        if [[ $name = pages-* ]]; then sort -rn "$B/$name.txt" | head -5
+        else grep -aE "^(FAILED|On the page)" "$B/$name.txt" | cut -c1-600; fi
+    done
+    [ ${#bad} = 0 ] || fail "The window: $bad"
+    for l in en de; do
+        # Nothing may be left out by mistake.
+        [ "$(cat "$B"/clicks-$l-*.txt | grep -cx 'ok: every page')" = ${#parts} ] || fail "Clicking ($l) has not ended"
         echo "ok: clicked through every page ($l)"
-        nice -n 12 "$APP" --demo --pictures "$B/pages-$l" -AppleLanguages "($l)" > "$B/pages-$l.txt" 2>&1 || {
-            sort -rn "$B/pages-$l.txt" | head -5
-            fail "The pages ($l)"
-        }
         echo "ok: the highest page: $(sort -rn "$B/pages-$l.txt" | head -1) ($l)"
     done
 }
