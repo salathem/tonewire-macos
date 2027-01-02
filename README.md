@@ -29,7 +29,7 @@ A sound card for your network cable. Every program on the Mac can use sound that
 
 Everything that was measured, also what went wrong: [IMPLEMENTATIONS](https://github.com/salathem/tonewire/blob/main/IMPLEMENTATIONS.md).
 
-**About 0.4.0:** the measurements with a console were made with 0.3.2 and 0.3.3. What has changed since then, above all the way of the sound from the card to the app, has run for 12 hours on one Mac without a dropout, but not yet with a console.
+**About 0.4.0:** the measurements with a console were made with 0.3.2 and 0.3.3. What has changed since then, above all the way of the sound from the card to the app, has run for 12 hours on one Mac without a dropout, with a PC as the receiver, but not yet with a console. On the PC 119 packets were missing in the minute in which a VPN was started on the Mac. We do not know yet whether that was the reason.
 
 **Not tested:** Dante and RAVENNA devices, more than 16 channels from one Mac over a real network, and giving the clock in a real network. With 64 channels the last packet of a millisecond may leave up to 1.6 ms late when macOS runs Tonewire on the efficient cores. Nothing was lost in our tests, but it should be less than 1 ms. Nobody has certified it, and it does not claim to conform to AES67.
 
