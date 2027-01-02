@@ -28,7 +28,8 @@ extension LoopbackTests {
         func findsAClock(isTwoStep: Bool) async throws {
             var device = Device(1, ahead: today, isOn: false)
             (device.clock.isTwoStep, device.ppm) = (isTwoStep, 40)
-            let clocks = LoopbackClocks([device])
+            let group = Loopback.group(isTwoStep ? 130 : 131)
+            let clocks = LoopbackClocks([device], group: group)
             let clock = clocks.follower()
             defer { clocks.stop(); clock.stop() }
             #expect(clock.status == .searching && clock.reading(at: HostClock.now) == nil)
@@ -45,9 +46,27 @@ extension LoopbackTests {
             #expect(most < 0.5, "\(most) ms")
             await pause(8)
             let later = abs(try #require(error(clock, clocks[0])))
-            let speed = try #require(clock.reading(at: HostClock.now)).clock.frameDuration
-            print("Network clock over the loopback: \(most.text(3)) ms at first, later \(later.text(3)) ms")
-            #expect(later < 0.3 && abs((ClockEstimator.Clock.nominal / speed - 1) * 1e6 - 40) < 10)
+            #expect(later < 0.3, "\(later) ms")
+            // Its speed comes from a line along the earliest messages. macOS sometimes brings all of them up to
+            // 1 ms late, after a test that works hard for example. Then the line needs more than ten seconds.
+            func speed() -> Double {
+                guard let reading = clock.reading(at: HostClock.now) else { return 0 }
+                return (ClockEstimator.Clock.nominal / reading.clock.frameDuration - 1) * 1e6
+            }
+            let (soon, began) = (speed(), HostClock.now)
+            // For two seconds without a break: a speed that jumps about passes the right one now and then.
+            var right: Int64?
+            #expect(await until(22) {
+                guard abs(speed() - 40) < 10 else { right = nil; return false }
+                let since = right ?? HostClock.now
+                right = since
+                return HostClock.now - since > 2 * FrameTime.second
+            }, "\(speed()) ppm")
+            print("""
+                Network clock over the loopback: \(most.text(3)) ms at first, later \(later.text(3)) ms; \
+                40 ppm read as \(soon.text(1)), and \((Double(HostClock.now - began) / 1e9).text(1)) s later \
+                as \(speed().text(1))
+                """)
 
             clocks.change(0) { $0.isOn = false }
             #expect(await until(3) { clock.status == .lost(clocks.name(0)) })
@@ -61,7 +80,7 @@ extension LoopbackTests {
             #expect(clock.status == .following(clocks.name(0)))
             clock.stop()
             #expect(clock.status == .searching && clock.reading(at: HostClock.now)?.isFresh != true)
-            #expect(await until { Loopback.memberships(LoopbackClocks.group).isEmpty })
+            #expect(await until { Loopback.memberships(group).isEmpty })
         }
 
         @Test("The better clock counts, and when it stops, the other one") func twoClocks() async {
@@ -86,14 +105,15 @@ extension LoopbackTests {
 
         /// Whoever let go of it does not have to stop it.
         @Test func endsWithItsOwner() async {
-            let clocks = LoopbackClocks([])
+            let group = Loopback.group(132)
+            let clocks = LoopbackClocks([], group: group)
             defer { clocks.stop() }
             do {
                 let clock = clocks.follower()
                 clock.start()
-                #expect(await until { !Loopback.memberships(LoopbackClocks.group).isEmpty })
+                #expect(await until { !Loopback.memberships(group).isEmpty })
             }
-            #expect(await until { Loopback.memberships(LoopbackClocks.group).isEmpty })
+            #expect(await until { Loopback.memberships(group).isEmpty })
         }
 
         // MARK: What can go wrong

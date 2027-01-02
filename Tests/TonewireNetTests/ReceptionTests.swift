@@ -133,7 +133,7 @@ extension LoopbackTests {
         // MARK: Joining
 
         @Test("Section 5: joins only on the chosen interface") func joinsOnlyOnTheChosenInterface() async throws {
-            let group = Loopback.group(3)
+            let group = Loopback.group(203)
             let listener = Listener([WantedStream(0, group, port)])
             defer { listener.receiver.stop() }
             #expect(Loopback.memberships(group) == [])
@@ -227,6 +227,7 @@ extension LoopbackTests {
 
         /// An adapter that is unplugged takes the whole interface with it.
         @Test("Section 5: the interface is gone and comes back") func adapter() async {
+            let one = Loopback.group(204)
             let talkers = LoopbackTalkers(port: port, [one: TestTalker()])
             let pretence = Pretence()
             let listener = Listener([WantedStream(0, one, port)], look: pretence.look)
@@ -457,6 +458,7 @@ extension LoopbackTests {
         /// If a socket were closed too early, its number could already belong to somebody else when the real-time
         /// thread reads it once more.
         @Test func aSocketIsClosedOnlyWhenNobodyReadsIt() async {
+            let one = Loopback.group(205)
             let talkers = LoopbackTalkers(port: port, [one: TestTalker()])
             let listener = Listener([WantedStream(0, one, port)])
             defer { talkers.stop(); listener.sink.letGo(); listener.receiver.stop() }
@@ -494,7 +496,7 @@ extension LoopbackTests {
         @Test("Architecture: the real-time thread allocates no memory") func neverAllocates() async throws {
             let pretence = Pretence()
             let isBroken = Atomic(false)
-            let (three, four) = (Loopback.group(3), Loopback.group(4))
+            let (two, three, four) = (Loopback.group(206), Loopback.group(3), Loopback.group(4))
             let talkers = LoopbackTalkers(port: port, [
                 one: TestTalker(ssrc: 1), two: TestTalker(channels: 2, ssrc: 2),
                 three: TestTalker(channels: 2, payloadType: 99, ssrc: 3),

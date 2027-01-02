@@ -209,7 +209,7 @@ extension LoopbackTests {
 
         /// Without any option it wants the port all for itself. If it comes after us, it does not get it.
         @Test func withoutOptionsItMustComeBeforeUs() async throws {
-            let group = Loopback.group(4)
+            let group = Loopback.group(207)
             let listener = Listener([WantedStream(0, group, port)])
             listener.receiver.start()
             #expect(await until { !Loopback.memberships(group).isEmpty })

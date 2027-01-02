@@ -105,6 +105,32 @@ private final class Stopwatch: Sendable {
     }
 }
 
+/// How long this program has been calculating so far: on all cores, and on the fast ones only.
+private struct Calculated {
+    let all, fast: UInt64
+
+    /// Fails if the system does not say. Otherwise all of it would look like slow cores, and they may take
+    /// longer.
+    static func now() throws -> Self {
+        var info = rusage_info_v6()
+        let result = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) {
+                proc_pid_rusage(getpid(), RUSAGE_INFO_V6, $0)
+            }
+        }
+        try #require(result == 0 && info.ri_user_time > 0)
+        return Self(
+            all: info.ri_user_time + info.ri_system_time, fast: info.ri_user_ptime + info.ri_system_ptime)
+    }
+
+    /// How much of the time since then was on fast cores, from 0 to 1.
+    static func onFastCores(since before: Self) throws -> Double {
+        let now = try now()
+        try #require(now.all > before.all)
+        return min(1, Double(now.fast - before.fast) / Double(now.all - before.all))
+    }
+}
+
 extension LoopbackTests {
     @Suite struct ManyChannelsTests {
         @Test("64 channels in eight streams: every one in its place, all of them together, nothing missing")
@@ -133,7 +159,7 @@ extension LoopbackTests {
             })
             await pause(1)
 
-            var (attempts, late, dropouts, lateness, cpu) = (0, 0.0, 0, Int64(0), 0.0)
+            var (attempts, late, dropouts, lateness, cpu, onFastCores) = (0, 0.0, 0, Int64(0), 0.0, 0.0)
             var heard: [[Eavesdropper.Heard]] = []
             repeat {
                 attempts += 1
@@ -141,9 +167,10 @@ extension LoopbackTests {
                 (_, _) = (witness.takeLatest(), speaker.sender.status)
                 ears.forEach { $0.forget() }
                 watch.startOver()
-                let (used, began) = (watch.used, HostClock.now)
+                let (used, began, calculated) = (watch.used, HostClock.now, try Calculated.now())
                 await pause(10)
                 cpu = Double(watch.used - used) / Double(HostClock.now - began)
+                onFastCores = try Calculated.onFastCores(since: calculated)
                 lateness = speaker.sender.status.values.map(\.lateness).max() ?? 0
                 await pause(0.1)
                 heard = ears.map(\.all)
@@ -196,13 +223,21 @@ extension LoopbackTests {
             let longest = Double(watch.longest.load(ordering: .relaxed)) / 1000
             print("""
                 64 channels in eight streams: \(count) packets each, \(dropouts) dropouts; the thread that \
-                sends calculates for \((cpu * 1000).text()) µs per millisecond; all eight streams take \
+                sends calculates for \((cpu * 1000).text()) µs per millisecond, and this program was on fast \
+                cores for \((onFastCores * 100).text()) % of its time; all eight streams take \
                 \(average.text()) µs, at most \(longest.text()) µs; the last packet was up to \
                 \((Double(lateness) / 1e6).text(2)) ms late; this computer was up to \(late.text(2)) ms \
                 late; attempt \(attempts)
                 """)
-            // It has asked the system for 0.25 ms.
-            #expect(cpu < 0.25)
+            // It has asked the system for 0.25 ms of every millisecond, and on a fast core it needs a third of
+            // that. But macOS likes to run it on the efficient cores, where the same work takes up to five times
+            // as long. Then it may take as long as its deadline, 0.5 ms. In between it depends on how much of the
+            // time was on which cores.
+            #expect(cpu < 1 / (onFastCores / 0.25 + (1 - onFastCores) / 0.5))
+            // That is only the mean. A single millisecond may take longer, but nobody may have to wait for it: on
+            // the efficient cores the last packet was up to 1.6 ms late. Not counted is how late this computer was
+            // for everybody.
+            #expect(Double(lateness) / 1e6 < 2 + late)
         }
     }
 }

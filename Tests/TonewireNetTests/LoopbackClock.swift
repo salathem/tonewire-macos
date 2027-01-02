@@ -29,12 +29,16 @@ final class LoopbackClocks: Sendable {
     }
 
     static let group = Loopback.group(129)
+    private let group: String
     let ports = [Loopback.freePort(), Loopback.freePort()]
     private let devices: Mutex<[Device]>
     private let isClosing = Atomic(false)
 
-    init(_ devices: [Device]) {
+    /// With another `group` if it matters who belongs to it: now and then, macOS keeps a group after the last
+    /// one has left, even after the whole program has ended.
+    init(_ devices: [Device], group: String = LoopbackClocks.group) {
         self.devices = Mutex(devices)
+        self.group = group
         run("Clocks") { self.send() }
     }
 
@@ -55,7 +59,7 @@ final class LoopbackClocks: Sendable {
         change: (inout NetworkClock.Source) -> Void = { _ in }
     ) -> NetworkClock {
         var source = NetworkClock.Source(
-            interface: Loopback.interface, group: address(Self.group), ports: ports, look: look)
+            interface: Loopback.interface, group: address(group), ports: ports, look: look)
         change(&source)
         return NetworkClock(source)
     }
@@ -69,7 +73,7 @@ final class LoopbackClocks: Sendable {
 
     private func send() {
         let post = LoopbackPost()
-        let (event, general) = (post.target(Self.group, ports[0]), post.target(Self.group, ports[1]))
+        let (event, general) = (post.target(group, ports[0]), post.target(group, ports[1]))
         var (sequence, next) = (UInt16(65_500), HostClock.now)
         while !isClosing.load(ordering: .relaxed) {
             sequence &+= 1

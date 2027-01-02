@@ -90,6 +90,9 @@ enum Loopback {
     }
 
     /// On which interfaces this computer belongs to a group at the moment.
+    ///
+    /// macOS sometimes keeps a group after everybody has left it, even after this program has ended. So a test that
+    /// wants to see it empty needs one in which no other test has been.
     static func memberships(_ group: String) -> Set<String> {
         var list: UnsafeMutablePointer<ifmaddrs>?
         guard getifmaddrs(&list) == 0 else { return ["unknown"] }

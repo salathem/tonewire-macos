@@ -27,9 +27,10 @@ private func unbroken(_ all: [Eavesdropper.Heard]) -> ArraySlice<Eavesdropper.He
     return all[begin...]
 }
 
-/// The parts of the `o=` line: name, session number, version, and the address at the end.
+/// The parts of the `o=` line: name, session number, version, and the address at the end. Without the numbers
+/// in front of the description: one of them is random, and may look like a space.
 private func origin(_ announcement: [UInt8]) -> [String] {
-    String(decoding: announcement, as: UTF8.self).split(whereSeparator: \.isNewline)
+    String(decoding: announcement.dropFirst(8), as: UTF8.self).split(whereSeparator: \.isNewline)
         .first { $0.contains("o=") }.map { $0.split(separator: " ").map(String.init) } ?? []
 }
 
@@ -534,6 +535,8 @@ extension LoopbackTests {
         // MARK: Announcing
 
         @Test("Section 4: can be found, and is withdrawn at the end") func isFound() async throws {
+            // Nobody else is in these. See `Loopback.memberships`.
+            let (one, two) = (Loopback.audioGroup(201), Loopback.audioGroup(202))
             let speaker = Speaker()
             let finder = StreamFinder(StreamFinder.Source(
                 interface: Loopback.interface, port: speaker.announcementPort))
